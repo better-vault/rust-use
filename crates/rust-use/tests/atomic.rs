@@ -50,11 +50,11 @@ fn failed_atomic_batch_restores_both_primitives_in_reverse_order() {
     let agent = ui.agent();
     assert_eq!(
         agent.handle("act atomic\n@1 set 5; @2 fail"),
-        "err 2 @2 fail: rejected\nrolled back\nrev 5\n@1 meter =1 !set(level:int) !fail\n@2 meter =2 !set(level:int) !fail"
+        "err 2 @2 fail: rejected\nrolled back\nrev 6\n@1 meter =1 !set(level:int) !fail\n@2 meter =2 error=\"rejected\" !set(level:int) !fail"
     );
     assert_eq!(first.read(|m| m.level), Some(1));
     assert_eq!(second.read(|m| m.level), Some(2));
-    assert_eq!(agent.diff().to_string(), "rev 5");
+    assert_eq!(agent.diff().to_string(), "rev 6");
     let events = events.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(
         events
@@ -68,8 +68,9 @@ fn failed_atomic_batch_restores_both_primitives_in_reverse_order() {
                 3,
                 ChangeSource::Agent
             ),
-            (second.id(), &ChangeKind::Restored, 4, ChangeSource::Agent),
-            (first.id(), &ChangeKind::Restored, 5, ChangeSource::Agent),
+            (second.id(), &ChangeKind::Error, 4, ChangeSource::Agent),
+            (second.id(), &ChangeKind::Restored, 5, ChangeSource::Agent),
+            (first.id(), &ChangeKind::Restored, 6, ChangeSource::Agent),
         ]
     );
 }

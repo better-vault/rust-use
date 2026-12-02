@@ -91,6 +91,10 @@ pub struct ComponentInfo {
     pub revision: u64,
     /// Visible state.
     pub describe: Describe,
+    /// Most recent action still awaiting approval.
+    pub pending: Option<String>,
+    /// Most recent agent action error, cleared by a successful action or update.
+    pub error: Option<String>,
     /// Currently enabled actions, in declaration order.
     pub actions: Vec<ActionSpec>,
     /// Whether the component supports queries.
@@ -119,6 +123,10 @@ pub enum ChangeKind {
     Unmounted,
     /// A named action succeeded or changed visible state before being rejected.
     Action(String),
+    /// An action started or finished waiting for approval.
+    Pending,
+    /// An agent action failed without reporting a primitive state change.
+    Error,
     /// An atomic batch restored the primitive's checkpoint.
     Restored,
     /// App code directly updated the primitive.
@@ -183,6 +191,9 @@ struct Entry {
     name: &'static str,
     label: Option<String>,
     revision: u64,
+    // Each wait is keyed by the revision that announced its start.
+    pending: Vec<(u64, String)>,
+    last_error: Option<String>,
     cell: Cell,
 }
 
@@ -338,6 +349,8 @@ impl Ui {
                 hidden_since: 0,
                 label: None,
                 revision: 0,
+                pending: Vec::new(),
+                last_error: None,
                 cell: Arc::new(Mutex::new(CellState {
                     primitive: Box::new(primitive),
                     reserved: false,
@@ -417,6 +430,8 @@ impl Ui {
             .ok_or_else(|| missing(id))?;
         let hidden = e.hidden;
         let (name, label, revision) = (e.name, e.label.clone(), e.revision);
+        let pending = e.pending.last().map(|(_, action)| action.clone());
+        let error = e.last_error.clone();
         drop(state);
         let mut describe = Describe::new();
         guard.primitive.describe(&mut describe);
@@ -428,6 +443,8 @@ impl Ui {
             label,
             revision,
             describe,
+            pending,
+            error,
             actions,
             queryable: guard.primitive.queryable(),
         })
@@ -540,7 +557,7 @@ impl Ui {
         tx: Option<&mut Tx<'_>>,
     ) -> Result<Value, InvokeError> {
         let (id, cell) = self.target(r, source)?;
-        let mut guard = lock(&cell);
+        let guard = lock(&cell);
         if tx.is_none() && guard.reserved {
             return Err(InvokeError::TransactionActive(id));
         }
@@ -552,7 +569,7 @@ impl Ui {
             .ok_or_else(|| missing(id))?;
         let (name, label) = (entry.name, entry.label.clone());
         drop(state);
-        let mut spec = check_action(&*guard.primitive, name, action)?;
+        let (mut guard, mut spec) = self.check_action(guard, id, name, action, source)?;
         let confirm = spec.and_then(|a| a.confirm);
         let hooks = lock(&self.inner.interceptors).clone();
         if !hooks.is_empty() || (source == ChangeSource::Agent && confirm.is_some()) {
@@ -578,6 +595,7 @@ impl Ui {
                 let approver = lock(&self.inner.approver)
                     .clone()
                     .ok_or_else(|| InvokeError::Denied(format!("needs a person: {text}")))?;
+                let _pending = self.begin_pending(&request)?;
                 approver.wait(&request, text).map_err(InvokeError::Denied)?;
             }
             guard = lock(&cell);
@@ -585,7 +603,7 @@ impl Ui {
             if tx.is_none() && guard.reserved {
                 return Err(InvokeError::TransactionActive(id));
             }
-            spec = check_action(&*guard.primitive, name, action)?;
+            (guard, spec) = self.check_action(guard, id, name, action, source)?;
             let updated = spec.and_then(|a| a.confirm);
             if source == ChangeSource::Agent
                 && updated != confirm
@@ -606,26 +624,102 @@ impl Ui {
             .primitive
             .invoke(action, args)
             .ok_or_else(|| unknown(&*guard.primitive, name, action))?;
-        if result.is_ok()
-            || (matches!(&result, Err(ActionError::Rejected(_)))
-                && before.is_some_and(|before| {
-                    let mut after = Describe::new();
-                    guard.primitive.describe(&mut after);
-                    before != after
-                }))
-        {
-            let event =
-                lock(&self.inner.state).event(id, ChangeKind::Action(action.into()), source);
-            drop(guard);
+        let changed = matches!(&result, Err(ActionError::Rejected(_)))
+            && before.is_some_and(|before| {
+                let mut after = Describe::new();
+                guard.primitive.describe(&mut after);
+                before != after
+            });
+        let event = self.action_event(id, action, source, result.as_ref().err(), changed);
+        drop(guard);
+        if let Some(event) = event {
             self.notify(&event);
         }
         result.map_err(InvokeError::from)
+    }
+
+    fn begin_pending(&self, request: &ActionRequest<'_>) -> Result<PendingWait<'_>, ResolveError> {
+        let ActionRequest {
+            id, action, source, ..
+        } = *request;
+        let mut state = lock(&self.inner.state);
+        let revision = state.revision + 1;
+        let entry = state
+            .entries
+            .get_mut(&id)
+            .filter(|e| e.accessible(source))
+            .ok_or_else(|| missing(id))?;
+        entry.pending.push((revision, action.into()));
+        let event = state.event(id, ChangeKind::Pending, source);
+        drop(state);
+        let pending = PendingWait {
+            ui: self,
+            id,
+            revision,
+            source,
+        };
+        self.notify(&event);
+        Ok(pending)
+    }
+
+    fn check_action<'a>(
+        &self,
+        guard: MutexGuard<'a, CellState>,
+        id: ComponentId,
+        name: &str,
+        action: &str,
+        source: ChangeSource,
+    ) -> Result<(MutexGuard<'a, CellState>, Option<ActionSpec>), InvokeError> {
+        let p = &*guard.primitive;
+        if !p.owns(action) {
+            return Err(unknown(p, name, action));
+        }
+        if !p.is_enabled(action) {
+            let error = ActionError::Disabled(action.into());
+            let event = self.action_event(id, action, source, Some(&error), false);
+            drop(guard);
+            if let Some(event) = event {
+                self.notify(&event);
+            }
+            return Err(error.into());
+        }
+        let spec = p.actions().into_iter().find(|a| a.name == action);
+        Ok((guard, spec))
+    }
+
+    // Call with the component locked so the action's result and its revision stay in order.
+    fn action_event(
+        &self,
+        id: ComponentId,
+        action: &str,
+        source: ChangeSource,
+        error: Option<&ActionError>,
+        changed: bool,
+    ) -> Option<ChangeEvent> {
+        let kind = if error.is_none() || changed {
+            ChangeKind::Action(action.into())
+        } else if source == ChangeSource::Agent {
+            ChangeKind::Error
+        } else {
+            return None;
+        };
+        let mut state = lock(&self.inner.state);
+        let entry = state.entries.get_mut(&id)?;
+        match error {
+            None => entry.last_error = None,
+            Some(error) if source == ChangeSource::Agent => {
+                entry.last_error = Some(error.to_string());
+            }
+            Some(_) => (),
+        }
+        Some(state.event(id, kind, source))
     }
 
     /// Run a batch of checkpointed actions from the given source.
     ///
     /// Actions publish their usual change events as they run. If the closure returns
     /// an error, touched primitives are restored in reverse order of first invocation.
+    /// Recorded action errors follow the usual rules for clearing them.
     /// Each restoration advances the revision and publishes one [`ChangeKind::Restored`]
     /// event after the state has been restored.
     ///
@@ -723,6 +817,28 @@ impl Ui {
         for hook in hooks {
             hook(event);
         }
+    }
+}
+
+struct PendingWait<'a> {
+    ui: &'a Ui,
+    id: ComponentId,
+    revision: u64,
+    source: ChangeSource,
+}
+
+impl Drop for PendingWait<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.ui.inner.state);
+        let Some(entry) = state.entries.get_mut(&self.id) else {
+            return;
+        };
+        entry
+            .pending
+            .retain(|(revision, _)| *revision != self.revision);
+        let event = state.event(self.id, ChangeKind::Pending, self.source);
+        drop(state);
+        self.ui.notify(&event);
     }
 }
 
@@ -848,20 +964,6 @@ fn unknown(p: &dyn Erased, name: &str, action: &str) -> InvokeError {
     }
 }
 
-fn check_action(
-    p: &dyn Erased,
-    name: &str,
-    action: &str,
-) -> Result<Option<ActionSpec>, InvokeError> {
-    if !p.owns(action) {
-        return Err(unknown(p, name, action));
-    }
-    if !p.is_enabled(action) {
-        return Err(ActionError::Disabled(action.into()).into());
-    }
-    Ok(p.actions().into_iter().find(|a| a.name == action))
-}
-
 /// Typed access to a mounted primitive. Dropping a handle leaves it mounted.
 pub struct Handle<P: Primitive> {
     ui: Ui,
@@ -964,7 +1066,10 @@ impl<P: Primitive> Handle<P> {
         }
         self.ui.resolve(self.id).ok()?;
         let result = f(guard.primitive.as_any_mut().downcast_mut()?);
-        let event = lock(&self.ui.inner.state).event(self.id, ChangeKind::Updated, source);
+        let mut state = lock(&self.ui.inner.state);
+        state.entries.get_mut(&self.id)?.last_error = None;
+        let event = state.event(self.id, ChangeKind::Updated, source);
+        drop(state);
         drop(guard);
         self.ui.notify(&event);
         Some(result)

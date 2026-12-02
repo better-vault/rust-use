@@ -3,7 +3,7 @@ use insta::assert_snapshot;
 use rust_use_agent::{SnapshotOptions, UiAgentExt, step};
 use rust_use_core::{
     ActionError, ActionSpec, Args, Behavior, ChangeSource, Describe, List, Page, ParamSpec,
-    Primitive, Query, Ui, Value,
+    Primitive, Query, TextInput, Ui, Value,
 };
 use std::{
     hint::black_box,
@@ -160,8 +160,8 @@ fn format_examples() {
     "#);
     assert_snapshot!(agent.handle("act \"Chess board\" move e2e4; # another move\n@2 move e2e5"),@r#"
     err 2 @2 move e2e5: illegal move (legal: a2a3 a2a4 b1a3 b1c3 …)
-    rev 8
-    @2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1" turn=b check !move(uci) !undo
+    rev 9
+    @2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1" turn=b check error="illegal move (legal: a2a3 a2a4 b1a3 b1c3 …)" !move(uci) !undo
     "#);
     assert_snapshot!(agent.handle("query \"Country\" sw"),@"
     Sweden
@@ -170,8 +170,8 @@ fn format_examples() {
     ");
     assert_snapshot!(agent.handle("query \"Country\" sw from=50"),@"total 2");
     assert_eq!(agent.handle("diff 7"), agent.diff_since(7).to_string());
-    assert_eq!(agent.handle("diff"), "rev 8");
-    assert_eq!(agent.handle("diff 8"), "rev 8");
+    assert_eq!(agent.handle("diff"), "rev 9");
+    assert_eq!(agent.handle("diff 9"), "rev 9");
     assert!(agent.handle("diff invalid").starts_with("err"));
 }
 
@@ -284,9 +284,50 @@ fn compact_screen_budget() {
     assert_eq!(snapshot.to_string().len(), ordinary + 1);
     assert_eq!(snapshot.components.len(), 20);
     assert!(snapshot.to_string().len() < 1400);
+    let first = &mut snapshot.components[0];
+    let error = "try \"again\"\npath\\name";
+    first.pending = Some("toggle".into());
+    first.error = Some(error.into());
+    assert_eq!(
+        snapshot.to_string().lines().nth(1),
+        Some(
+            r#"@1 mute-button =false volume=40 pending=toggle error="try \"again\"\npath\\name" !!toggle !set_volume(volume:int)"#
+        )
+    );
+    let first = &snapshot.to_json()["components"][0];
+    assert_eq!(first["pending"], "toggle");
+    assert_eq!(first["error"], error);
     let reply = agent.handle("act @1 toggle");
     assert_eq!(reply.lines().filter(|s| s.starts_with('@')).count(), 1);
     assert!(reply.starts_with("ok\n=> 1 true\nrev 21\n@1 "));
+}
+
+#[test]
+fn text_input_error_attribute_takes_precedence() {
+    #[derive(rust_use_macros::Primitive)]
+    #[primitive(no_actions)]
+    struct TextField {
+        #[behavior]
+        input: TextInput,
+    }
+
+    let ui = Ui::new();
+    ui.mount(TextField {
+        input: TextInput::new().validate(|_| Err("invalid".into())),
+    });
+    let agent = ui.agent();
+    assert_eq!(
+        agent.handle("act @1 set bad"),
+        "err 1 @1 set bad: invalid\nrev 2\n@1 text-field =bad error=invalid !set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
+    );
+    let snapshot = agent.snapshot();
+    let component = &snapshot.to_json()["components"][0];
+    assert_eq!(component["error"], "invalid");
+    assert_eq!(component["attrs"]["error"], "invalid");
+    assert_eq!(
+        snapshot.to_string(),
+        "rev 2\n@1 text-field =bad error=invalid !set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
+    );
 }
 
 #[test]

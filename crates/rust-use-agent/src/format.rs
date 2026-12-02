@@ -68,6 +68,16 @@ pub(crate) fn component(w: &mut impl Write, c: &ComponentInfo, docs: bool) -> fm
             }
         }
     }
+    if let Some(action) = &c.pending {
+        w.write_str(" pending=")?;
+        string(w, action, false)?;
+    }
+    if let Some(error) = &c.error
+        && c.describe.get("error").is_none()
+    {
+        w.write_str(" error=")?;
+        string(w, error, true)?;
+    }
     for a in &c.actions {
         let prefix = if a.confirm.is_some() { "!!" } else { "!" };
         write!(w, " {prefix}{}", a.name)?;
@@ -138,6 +148,12 @@ pub(crate) fn json_component(c: &ComponentInfo, docs: bool) -> Value {
     let mut result = json!({"id":c.id.get(),"kind":c.name,"label":c.label,"revision":c.revision,"attrs":attrs,"actions":actions,"query":c.queryable});
     if let Some(v) = c.describe.primary() {
         result["value"] = v.clone();
+    }
+    if let Some(action) = &c.pending {
+        result["pending"] = action.as_str().into();
+    }
+    if let Some(error) = &c.error {
+        result["error"] = error.as_str().into();
     }
     result
 }

@@ -8,7 +8,10 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -150,7 +153,7 @@ fn dispatch_errors_and_veto_order() {
         );
         assert_eq!(r.args.as_slice(), &[Value::from(3)]);
         assert_eq!(read.read(|c| c.0.get()), Some(0));
-        assert_eq!(read.ui().component(r.id).unwrap().revision, 2);
+        assert_eq!(read.ui().component(r.id).unwrap().revision, 3);
         count.fetch_add(1, Ordering::SeqCst);
         Decision::Deny("locked".into())
     });
@@ -170,6 +173,10 @@ fn dispatch_errors_and_veto_order() {
         invoke("reset"),
         Err(ActionError::Disabled("reset".into()).into())
     );
+    assert_eq!(
+        ui.component(h.id()).unwrap().error,
+        Some(ActionError::Disabled("reset".into()).to_string())
+    );
     assert_eq!(invoke("add"), Err(InvokeError::Denied("locked".into())));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop((first, second));
@@ -178,7 +185,7 @@ fn dispatch_errors_and_veto_order() {
         h.invoke("add", (), ChangeSource::User),
         Err(ActionError::MissingArg("amount").into())
     );
-    assert_eq!(ui.revision(), 2);
+    assert_eq!(ui.revision(), 3);
     assert_eq!(Decision::from(false), Decision::Deny("denied".into()));
     let guard = ui.intercept(|_| false.into());
     for source in [
@@ -192,8 +199,240 @@ fn dispatch_errors_and_veto_order() {
         );
     }
     drop(guard);
-    assert_eq!(ui.revision(), 2);
+    assert_eq!(ui.revision(), 3);
 }
+
+struct TextField(TextInput);
+
+impl Behavior for TextField {
+    fn describe(&self, out: &mut Describe) {
+        self.0.describe(out);
+    }
+
+    fn actions(&self) -> Vec<ActionSpec> {
+        self.0.actions()
+    }
+
+    fn is_enabled(&self, action: &str) -> bool {
+        self.0.is_enabled(action)
+    }
+
+    fn invoke(&mut self, action: &str, args: &Args) -> Option<Result<Value, ActionError>> {
+        self.0.invoke(action, args)
+    }
+}
+
+impl Primitive for TextField {
+    const NAME: &'static str = "text-field";
+}
+
+#[test]
+fn agent_error_clears_on_success_or_update() {
+    let ui = Ui::new();
+    let field = ui.mount(TextField(TextInput::new().max_len(3)));
+    let info = || ui.component(field.id()).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let _subscriber = ui.subscribe(move |event| log.lock().unwrap().push(event.clone()));
+    let set = |text, source| field.invoke("set", (text,), source);
+
+    let rejected = ActionError::Rejected("too long: max 3 characters".into());
+    assert_eq!(
+        set("long", ChangeSource::Agent),
+        Err(rejected.clone().into())
+    );
+    let failure = info();
+    assert_eq!(failure.error, Some(rejected.to_string()));
+    assert_eq!(failure.revision, 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        [ChangeEvent {
+            id: field.id(),
+            revision: 2,
+            source: ChangeSource::Agent,
+            kind: ChangeKind::Error,
+        }]
+    );
+    set("yes", ChangeSource::User).unwrap();
+    assert_eq!(info().error, None);
+
+    let veto = ui.intercept(|_| Decision::Deny("locked".into()));
+    assert_eq!(
+        set("no", ChangeSource::Agent),
+        Err(InvokeError::Denied("locked".into()))
+    );
+    assert_eq!(info().error, None);
+    assert_eq!(ui.revision(), 3);
+    drop(veto);
+
+    let error = field.invoke("set", (1,), ChangeSource::Agent).unwrap_err();
+    assert!(matches!(
+        error,
+        InvokeError::Action(ActionError::InvalidArg { .. })
+    ));
+    assert_eq!(info().error, Some(error.to_string()));
+    assert_eq!(field.update(ChangeSource::Program, |_| ()), Some(()));
+    assert_eq!(info().error, None);
+    assert_eq!(ui.revision(), 5);
+}
+
+#[test]
+fn changed_rejection_records_error_in_the_action_revision() {
+    let ui = Ui::new();
+    let field = ui.mount(TextField(
+        TextInput::new().validate(|_| Err("try again".into())),
+    ));
+    let before = ui.revision();
+    let (tx, rx) = mpsc::channel();
+    let read = ui.clone();
+    let _subscriber = ui.subscribe(move |event| {
+        tx.send((event.clone(), read.component(event.id).unwrap()))
+            .unwrap();
+    });
+    assert_eq!(
+        field.invoke("set", ("new",), ChangeSource::Agent),
+        Err(ActionError::Rejected("try again".into()).into())
+    );
+    let (event, info) = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(event.kind, ChangeKind::Action("set".into()));
+    assert_eq!(event.revision, before + 1);
+    assert_eq!(ui.revision(), event.revision);
+    assert_eq!(info.revision, event.revision);
+    assert_eq!(info.describe.primary(), Some(&Value::from("new")));
+    assert_eq!(info.error.as_deref(), Some("try again"));
+}
+
+struct Confirming;
+
+impl Behavior for Confirming {
+    fn describe(&self, _: &mut Describe) {}
+
+    fn actions(&self) -> Vec<ActionSpec> {
+        ["first", "second"]
+            .map(|name| ActionSpec::new(name, "", &[]).confirm("Continue?"))
+            .to_vec()
+    }
+
+    fn invoke(&mut self, _: &str, _: &Args) -> Option<Result<Value, ActionError>> {
+        Some(Ok(Value::Null))
+    }
+}
+
+impl Primitive for Confirming {
+    const NAME: &'static str = "confirming";
+}
+
+#[test]
+fn pending_is_visible_until_approval_is_answered() {
+    for approved in [true, false] {
+        let ui = Ui::new();
+        let target = ui.mount(Confirming);
+        let id = target.id();
+        let approvals = Approvals::new().timeout(Duration::from_secs(5));
+        let _registration = ui.require_approval(&approvals);
+        let (requests, next_request) = mpsc::channel();
+        let _listener = approvals.on_request(move |request| requests.send(request.id).unwrap());
+        let (events, next_event) = mpsc::channel();
+        let _subscriber = ui.subscribe(move |event| events.send(event.clone()).unwrap());
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| target.invoke("first", (), ChangeSource::Agent));
+            let request = next_request.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(ui.component(id).unwrap().pending.as_deref(), Some("first"));
+            assert_eq!(ui.agent_changes_since(1).changed, [id]);
+            let result = if approved {
+                assert!(approvals.approve(request));
+                Ok(Value::Null)
+            } else {
+                assert!(approvals.deny(request, "no"));
+                Err(InvokeError::Denied("no".into()))
+            };
+            assert_eq!(worker.join().unwrap(), result);
+        });
+        let info = ui.component(id).unwrap();
+        assert_eq!(info.pending, None);
+        assert_eq!(info.error, None);
+        assert_eq!(ui.agent_changes_since(2).changed, [id]);
+        for revision in [2, 3] {
+            assert_eq!(
+                next_event.try_recv().unwrap(),
+                ChangeEvent {
+                    id,
+                    revision,
+                    source: ChangeSource::Agent,
+                    kind: ChangeKind::Pending
+                }
+            );
+        }
+        if approved {
+            assert_eq!(
+                next_event.try_recv().unwrap().kind,
+                ChangeKind::Action("first".into())
+            );
+        }
+        assert!(next_event.try_recv().is_err());
+    }
+}
+
+#[test]
+fn pending_clears_on_timeout() {
+    let ui = Ui::new();
+    let target = ui.mount(Confirming);
+    let approvals = Approvals::new().timeout(Duration::from_millis(20));
+    let _registration = ui.require_approval(&approvals);
+    let read = ui.clone();
+    let _listener = approvals.on_request(move |request| {
+        assert_eq!(
+            read.component(request.component)
+                .unwrap()
+                .pending
+                .as_deref(),
+            Some("first")
+        );
+    });
+    assert_eq!(
+        target.invoke("first", (), ChangeSource::Agent),
+        Err(InvokeError::Denied(
+            "no answer from a person within 20ms".into()
+        ))
+    );
+    let info = ui.component(target.id()).unwrap();
+    assert_eq!(info.pending, None);
+    assert_eq!(info.error, None);
+    assert_eq!(info.revision, 3);
+}
+
+#[test]
+fn pending_tracks_overlapping_waits() {
+    let ui = Ui::new();
+    let target = ui.mount(Confirming);
+    let pending = || ui.component(target.id()).unwrap().pending;
+    let approvals = Approvals::new().timeout(Duration::from_secs(5));
+    let _registration = ui.require_approval(&approvals);
+    let (tx, rx) = mpsc::channel();
+    let _listener = approvals.on_request(move |request| tx.send(request.id).unwrap());
+    for last_started_finishes_first in [true, false] {
+        thread::scope(|scope| {
+            let first = scope.spawn(|| target.invoke("first", (), ChangeSource::Agent));
+            let first_id = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let second = scope.spawn(|| target.invoke("second", (), ChangeSource::Agent));
+            let second_id = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(pending().as_deref(), Some("second"));
+            let (id, worker, remaining, remaining_worker, action) = if last_started_finishes_first {
+                (second_id, second, first_id, first, "first")
+            } else {
+                (first_id, first, second_id, second, "second")
+            };
+            assert!(approvals.approve(id));
+            worker.join().unwrap().unwrap();
+            assert_eq!(pending().as_deref(), Some(action));
+            assert!(approvals.approve(remaining));
+            remaining_worker.join().unwrap().unwrap();
+            assert_eq!(pending(), None);
+        });
+    }
+}
+
 #[test]
 fn callbacks_observe_committed_state() {
     let ui = Ui::new();

@@ -30,7 +30,7 @@ rev 7
 
 - The first line is `rev <n>`, the `Ui` revision the snapshot reflects.
 - Each component then gets one line, ordered by id:
-  `@<id> <kind> ["<label>"] [=<value>] [<key>=<value> | <flag>]* [(!|!!)<action>[(<params>)]]* [?query]`.
+  `@<id> <kind> ["<label>"] [=<value>] [<key>=<value> | <flag>]* [pending=<action>] [error="<message>"] [(!|!!)<action>[(<params>)]]* [?query]`.
   - `<kind>` is the primitive's `NAME`.
   - The label is quoted and is omitted when the component has none.
   - `=<value>` is the primary value. It is omitted when there is none, or when it is `null`
@@ -38,6 +38,10 @@ rev 7
   - Attributes appear in the order the component wrote them. Booleans written with
     `Describe::bool_attr` appear as `key=true` or `key=false`. Other true boolean attributes,
     including flags, appear as bare keys. Other false boolean attributes and nulls are omitted.
+  - `pending` names the most recent action still awaiting a person's approval. `error` reports
+    the latest agent action failure until a successful action or direct update. A component's
+    own `error` attribute takes precedence in compact text. Structured components include
+    `pending` and `error` when set, with behavior attributes under `attrs`.
   - Only actions that are enabled right now are listed, prefixed with `!`. Actions requiring a person use
     `!!`, as in `!!delete(id)`. Verbose docs append ` (needs a person: <text>)`.
     Structured action descriptions include the prompt in `confirm`.
@@ -131,11 +135,11 @@ and gives enough for the agent to fix it without asking again:
 
 ```
 err 2 @2 move e2e5: illegal move (legal: a2a3 a2a4 b1a3 b1c3 …)
-rev 8
-@2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1" turn=b check !move(uci) !undo
+rev 9
+@2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1" turn=b check error="illegal move (legal: a2a3 a2a4 b1a3 b1c3 …)" !move(uci) !undo
 ```
 
-The error line comes first, then the diff of whatever the earlier steps changed.
+The error line comes first, then the diff, including any component error recorded by the failing step.
 
 ### Atomic scripts
 
@@ -153,16 +157,16 @@ err 2 @3 set 50: @3 slider can't be rolled back (add #[primitive(checkpoint)])
 ```
 
 If a step fails during dispatch, the reply adds `rolled back` after the error line. The diff
-shows the restored components at their original state, or only the `rev` line when there
-are no visible changes to report. Results from earlier steps are discarded. Subscribers see
-ordinary action events as the script runs, then one restoration event per restored primitive
+shows the restored primitive state and any recorded action error, or only the `rev` line when
+there are no visible changes to report. Results from earlier steps are discarded. Subscribers
+see ordinary change events as the script runs, then one restoration event per restored primitive
 with a new revision.
 
 ```
 err 2 board move e2e5: illegal move e2e5 (legal: a7a5 a7a6 …)
 rolled back
-rev 9
-@2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" turn=w !move(uci) !reset
+rev 10
+@2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" turn=w error="illegal move e2e5 (legal: a7a5 a7a6 …)" !move(uci) !reset
 ```
 
 ## Query

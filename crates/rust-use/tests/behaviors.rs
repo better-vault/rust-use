@@ -125,7 +125,7 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         agent.snapshot().to_string(),
         concat!(
-            "rev 5\n@1 search \"Search\" =\"h🦀éllo\" sel=[1,3] max=8 ",
+            "rev 6\n@1 search \"Search\" =\"h🦀éllo\" sel=[1,3] max=8 ",
             "!set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
         )
     );
@@ -139,7 +139,8 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
             source: InvokeError::Action(ActionError::Rejected(reason)),
             diff,
             ..
-        }) if reason == "too long: max 8 characters" && diff.changed.is_empty()
+        }) if reason == "too long: max 8 characters"
+            && diff.changed.first().and_then(|c| c.error.as_deref()) == Some(reason.as_str())
     ));
 
     let agent = agent.allow(|request| {
@@ -154,7 +155,7 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
         })
     ));
     let rejected_snapshot = concat!(
-        "rev 7\n@1 search \"Search\" =bad error=\"choose another term\" max=8 ",
+        "rev 9\n@1 search \"Search\" =bad error=\"choose another term\" max=8 ",
         "!set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
     );
     assert!(matches!(
@@ -167,7 +168,10 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
     ));
     assert_eq!(agent.snapshot().to_string(), rejected_snapshot);
     agent.act("Search clear")?;
-    assert_eq!(agent.snapshot().to_string(), format!("rev 8\n{empty_line}"));
+    assert_eq!(
+        agent.snapshot().to_string(),
+        format!("rev 10\n{empty_line}")
+    );
     assert_eq!(
         search.read(|search| search.input.history().to_vec()),
         Some(vec!["h🦀éllo".into()])
@@ -223,7 +227,7 @@ fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
     agent.act("@1 edit updated")?;
     assert_eq!(
         agent.snapshot().to_string(),
-        "rev 5\n@1 control =updated !edit(text)"
+        "rev 6\n@1 control =updated !edit(text)"
     );
     assert_eq!(
         editor.control.read(|control| control.input.is_editing()),
@@ -608,7 +612,7 @@ fn transfer() -> Result<(), Box<dyn std::error::Error>> {
         agent.act(r#"board move "Fix login" done"#)?;
         assert_eq!(
             agent.snapshot().to_string(),
-            "rev 4\n@1 kanban \"board\" todo=0 done=3 !move(item:any,to,at:int?) ?query"
+            "rev 6\n@1 kanban \"board\" todo=0 done=3 !move(item:any,to,at:int?) ?query"
         );
         assert_eq!(
             kanban.read(|k| k.board.list("done").map(<[String]>::to_vec)),
@@ -885,12 +889,12 @@ fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     prompt.update(ChangeSource::User, |prompt| prompt.dialog.open(None));
-    assert_eq!(agent.snapshot().to_string(), format!("rev 4\n{open}"));
+    assert_eq!(agent.snapshot().to_string(), format!("rev 6\n{open}"));
     agent.act("@1 cancel")?;
     let snapshot = agent.snapshot();
     assert_eq!(
         snapshot.to_string(),
-        "rev 5\n@1 confirm-delete \"Delete?\" result=false"
+        "rev 7\n@1 confirm-delete \"Delete?\" result=false"
     );
     assert_eq!(
         snapshot.to_json()["components"][0]["attrs"]["result"],
@@ -1015,10 +1019,10 @@ fn toast_agent() -> Result<(), Box<dyn std::error::Error>> {
     agent.act(format!("@1 dismiss {newest}"))?;
     assert_eq!(
         agent.snapshot().to_string(),
-        "rev 2\n@1 control =\"info: Working\" n=1 !dismiss(id:int) !dismiss_all ?query"
+        "rev 3\n@1 control =\"info: Working\" n=1 !dismiss(id:int) !dismiss_all ?query"
     );
     agent.act("@1 dismiss_all")?;
-    assert_eq!(agent.snapshot().to_string(), "rev 3\n@1 control ?query");
+    assert_eq!(agent.snapshot().to_string(), "rev 4\n@1 control ?query");
     for command in ["dismiss 1", "dismiss_all"] {
         assert!(matches!(
             agent.act(format!("@1 {command}")),

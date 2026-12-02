@@ -7,10 +7,10 @@ use std::{
     num::ParseIntError,
     str::FromStr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use crate::approvals::Registration;
@@ -277,6 +277,8 @@ type Subscriber = dyn Fn(&ChangeEvent) + Send + Sync;
 struct Inner {
     session: u64,
     state: Mutex<Registry>,
+    notified_revision: Mutex<u64>,
+    changed: Condvar,
     approver: Mutex<Option<Arc<Registration>>>,
     history: Mutex<Option<Arc<History>>>,
     interceptors: Hooks<Interceptor>,
@@ -296,6 +298,8 @@ impl Default for Inner {
         Self {
             session,
             state: Mutex::default(),
+            notified_revision: Mutex::default(),
+            changed: Condvar::new(),
             approver: Mutex::default(),
             history: Mutex::default(),
             interceptors: Arc::default(),
@@ -381,6 +385,21 @@ impl Ui {
     /// Read the latest global revision.
     pub fn revision(&self) -> u64 {
         lock(&self.inner.state).revision
+    }
+
+    /// Return the current revision once it exceeds `after` or the timeout expires.
+    pub fn wait_for_change(&self, after: u64, timeout: Duration) -> u64 {
+        let revision = self.revision();
+        if revision > after {
+            return revision;
+        }
+        let notified = lock(&self.inner.notified_revision);
+        drop(
+            self.inner
+                .changed
+                .wait_timeout_while(notified, timeout, |revision| *revision <= after),
+        );
+        self.revision()
     }
 
     /// Describe mounted components in ascending id order.
@@ -983,6 +1002,12 @@ impl Ui {
     }
 
     fn notify(&self, event: &ChangeEvent) {
+        let mut revision = lock(&self.inner.notified_revision);
+        // Concurrent changes can publish their events out of revision order.
+        *revision = (*revision).max(event.revision);
+        drop(revision);
+        self.inner.changed.notify_all();
+
         let hooks = lock(&self.inner.subscribers).clone();
         for hook in hooks {
             hook(event);

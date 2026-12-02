@@ -1,6 +1,7 @@
 use crate::{ActError, SnapshotOptions, Step, step};
 use rust_use_core::{Ref, Value};
 use serde_json::{Deserializer, Number};
+use std::time::Duration;
 
 pub(crate) fn atomic_header(input: &str) -> Option<&str> {
     let rest = input
@@ -245,6 +246,37 @@ impl<'a> Parser<'a> {
         } else {
             self.word().map(str::to_owned)
         }
+    }
+
+    pub(crate) fn wait_options(mut self) -> Result<(Option<u64>, Duration), Syntax> {
+        let revision = if self.rest.is_empty() || self.rest.starts_with("--") {
+            None
+        } else {
+            let revision = self
+                .word()?
+                .parse()
+                .map_err(|_| self.error("expected a revision number"))?;
+            self.gap()?;
+            Some(revision)
+        };
+        if self.rest.is_empty() {
+            return Ok((revision, Duration::from_secs(30)));
+        }
+        if self.word()? != "--timeout" {
+            return Err(self.error("expected --timeout <ms>"));
+        }
+        self.gap()?;
+        let millis = self
+            .word()?
+            .parse::<u64>()
+            .ok()
+            .filter(|&ms| ms <= 300_000)
+            .ok_or_else(|| self.error("expected a timeout from 0 to 300000 ms"))?;
+        self.gap()?;
+        if !self.rest.is_empty() {
+            return Err(self.error("unexpected argument after timeout"));
+        }
+        Ok((revision, Duration::from_millis(millis)))
     }
 
     pub(crate) fn search(

@@ -7,7 +7,10 @@ use rust_use_core::{
     ActionRequest, ChangeSource, ComponentInfo, InvokeError, Query, Ref, ResolveError,
     Subscription, Ui, Value,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 /// A protocol session with its own revision cursor and interceptor guards.
 pub struct Agent {
@@ -116,6 +119,19 @@ impl Agent {
     /// Return changes since the session cursor and advance it.
     pub fn diff(&self) -> Diff {
         self.finish_diff(self.last_seen.load(Ordering::Relaxed))
+    }
+
+    /// Wait for a revision newer than the session cursor or until the timeout expires.
+    /// Return the diff and advance the cursor.
+    pub fn wait(&self, timeout: Duration) -> Diff {
+        self.wait_since(self.last_seen.load(Ordering::Relaxed), timeout)
+    }
+
+    /// Wait for a revision newer than `revision` or until the timeout expires.
+    /// Return the diff since `revision` and advance the cursor.
+    pub fn wait_since(&self, revision: u64, timeout: Duration) -> Diff {
+        self.ui.wait_for_change(revision, timeout);
+        self.finish_diff(revision)
     }
 
     fn finish_diff(&self, since: u64) -> Diff {
@@ -312,6 +328,13 @@ impl Agent {
                 |_| "err expected diff [revision]".into(),
                 |rev| self.finish_diff(rev).to_string(),
             ),
+            "wait" => Parser::new(rest).wait_options().map_or_else(
+                |e| format!("err {e}"),
+                |(revision, timeout)| match revision {
+                    Some(revision) => self.wait_since(revision, timeout).to_string(),
+                    None => self.wait(timeout).to_string(),
+                },
+            ),
             "act" => self
                 .act(rest)
                 .map_or_else(|e| e.to_reply(), |out| out.to_string()),
@@ -334,7 +357,7 @@ impl Agent {
                 },
             ),
             _ => format!(
-                "err unknown command `{cmd}` (try: hello, snapshot, diff, act, undo, query)"
+                "err unknown command `{cmd}` (try: hello, snapshot, diff, wait, act, undo, query)"
             ),
         }
     }

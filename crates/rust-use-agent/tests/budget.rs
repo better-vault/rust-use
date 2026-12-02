@@ -7,6 +7,8 @@ use rust_use_core::{
 };
 use std::{
     hint::black_box,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -173,6 +175,69 @@ fn format_examples() {
     assert_eq!(agent.handle("diff"), "rev 9");
     assert_eq!(agent.handle("diff 9"), "rev 9");
     assert!(agent.handle("diff invalid").starts_with("err"));
+}
+
+#[test]
+fn wait_returns_the_next_action_diff() -> Result<(), Box<dyn std::error::Error>> {
+    let ui = Ui::new();
+    let button = ui.mount(Mute(false));
+    let agent = ui.agent();
+    agent.snapshot();
+    let (ready, started) = mpsc::channel();
+    let (result, reply) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        assert!(ready.send(()).is_ok());
+        let diff = agent.wait(Duration::from_secs(2));
+        assert!(result.send((diff, agent.diff())).is_ok());
+    });
+
+    started.recv_timeout(Duration::from_secs(1))?;
+    assert_eq!(
+        reply.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    button.invoke("toggle", (), ChangeSource::User)?;
+    let (diff, next) = reply.recv_timeout(Duration::from_millis(100))?;
+    assert_eq!(
+        diff.to_string(),
+        "rev 2\n@1 mute-button =true volume=40 !toggle !set_volume(volume:int)"
+    );
+    assert_eq!(next.to_string(), "rev 2");
+    assert!(worker.join().is_ok());
+    Ok(())
+}
+
+#[test]
+fn wait_times_out_at_the_current_revision() {
+    let ui = Ui::new();
+    ui.mount(Mute(false));
+    let agent = ui.agent();
+    assert_eq!(agent.handle("wait 0"), agent.diff_since(0).to_string());
+    let start = Instant::now();
+    assert_eq!(agent.handle("wait --timeout 25"), "rev 1");
+    assert!(start.elapsed() >= Duration::from_millis(25));
+    assert_eq!(agent.handle("wait 1 --timeout 0"), "rev 1");
+    assert_eq!(
+        agent.handle("wait 0 --timeout 300000"),
+        agent.diff_since(0).to_string()
+    );
+}
+
+#[test]
+fn wait_rejects_invalid_arguments() {
+    let agent = Ui::new().agent();
+    for request in [
+        "wait invalid",
+        "wait --timeout",
+        "wait --timeout -1",
+        "wait --timeout 300001",
+        "wait --timeout 18446744073709551616",
+        "wait 0 --timeout 1.5",
+        "wait 0 --timeout 0 --timeout 0",
+        "wait 0 --unknown 0",
+    ] {
+        assert!(agent.handle(request).starts_with("err "), "{request}");
+    }
 }
 
 fn large_screen() -> Ui {
@@ -449,7 +514,7 @@ fn invalid_scripts_do_not_start_dispatch() {
     }
     assert_eq!(
         agent.handle("help"),
-        "err unknown command `help` (try: hello, snapshot, diff, act, undo, query)"
+        "err unknown command `help` (try: hello, snapshot, diff, wait, act, undo, query)"
     );
 }
 

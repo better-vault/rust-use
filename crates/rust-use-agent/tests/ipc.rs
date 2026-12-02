@@ -10,6 +10,8 @@ use rust_use_core::{
 };
 use std::{
     io::{Read, Write},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -87,6 +89,38 @@ fn round_trip_and_independent_sessions() -> Result<(), IpcError> {
         assert_eq!(first.request(command)?, a.handle(command));
     }
     assert_eq!(second.request("diff")?, b.handle("diff"));
+    Ok(())
+}
+
+#[test]
+fn wait_allows_other_connections_to_snapshot_and_act() -> Result<(), Box<dyn std::error::Error>> {
+    let ui = screen();
+    let server = Server::new(&ui).endpoint(endpoint("wait")?).spawn()?;
+    let mut waiter = Client::connect(server.endpoint())?;
+    let snapshot = waiter.request("snapshot")?;
+    let (ready, started) = mpsc::channel();
+    let (result, reply) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        assert!(ready.send(()).is_ok());
+        assert!(result.send(waiter.request("wait --timeout 2000")).is_ok());
+    });
+
+    started.recv_timeout(Duration::from_secs(1))?;
+    assert!(matches!(
+        reply.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let mut reader = Client::connect(server.endpoint())?;
+    assert_eq!(reader.request("snapshot")?, snapshot);
+    assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let mut actor = Client::connect(server.endpoint())?;
+    assert!(actor.request("act counter inc")?.starts_with("ok\n"));
+    assert_eq!(
+        reply.recv_timeout(Duration::from_secs(1))??,
+        "rev 3\n@1 counter =1 !inc !!confirmed_inc"
+    );
+    assert!(worker.join().is_ok());
     Ok(())
 }
 

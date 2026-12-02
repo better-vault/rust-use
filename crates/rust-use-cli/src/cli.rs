@@ -10,6 +10,7 @@ use rust_use_core::ComponentId;
   rust-use snapshot --verbose
   rust-use snapshot --from @101 --limit 50
   rust-use diff
+  rust-use wait --timeout 2000
   rust-use act 'board move e2e4; clock press'
   rust-use undo
   rust-use query Country sw --from 50
@@ -40,8 +41,14 @@ pub(crate) enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Read changes since the previous snapshot, act, undo, or diff.
+    /// Read changes since the previous snapshot, act, undo, diff, or wait.
     Diff,
+    /// Wait for changes since the saved revision.
+    Wait {
+        /// Milliseconds to wait (default 30000, maximum 300000).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(..=300_000))]
+        timeout: Option<u64>,
+    },
     /// Run one or more action steps.
     Act {
         /// Roll back the whole batch if any step fails.
@@ -92,6 +99,21 @@ mod tests {
     fn parse_undo_command() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from(["rust-use", "undo"])?;
         assert!(matches!(cli.command, Command::Undo));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_wait_timeout() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["rust-use", "wait", "--timeout", "2000"])?;
+        assert!(matches!(
+            cli.command,
+            Command::Wait {
+                timeout: Some(2000)
+            }
+        ));
+        for invalid in ["-1", "300001", "invalid"] {
+            assert!(Cli::try_parse_from(["rust-use", "wait", "--timeout", invalid]).is_err());
+        }
         Ok(())
     }
 

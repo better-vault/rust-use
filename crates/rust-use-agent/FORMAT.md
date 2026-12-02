@@ -96,7 +96,7 @@ rev 9
 ```
 
 The bridge remembers the last revision each agent session saw. `diff` with no argument means
-"since my last snapshot, diff, act or undo". `diff <n>` starts from revision `n` and advances the
+"since my last snapshot, diff, wait, act or undo". `diff <n>` starts from revision `n` and advances the
 session cursor to the returned revision. The CLI saves `<session hex>:<revision>` in
 `<app>.rev` across invocations. Before sending `diff`, it checks the session and revision with
 `hello` on the same connection. A saved revision from a different or unknown session, or one
@@ -105,6 +105,23 @@ ahead of the current revision, triggers `diff 0` and a CLI notice before the rep
 ```
 # app restarted; showing everything
 ```
+
+## Wait
+
+Send `wait [--timeout <ms>]` to wait for a revision newer than the connection's cursor.
+Use `wait <rev> [--timeout <ms>]` to start from an explicit revision. The timeout defaults
+to 30000 milliseconds and accepts integers from 0 through 300000. Invalid values return
+`err`. A timeout of zero checks for changes immediately.
+
+The reply uses the diff format and advances the same cursor. If the starting revision is
+already behind, the server replies immediately. On timeout, the reply contains only the
+current `rev <n>` line. A revision can advance without a visible change, in which case the
+reply also contains only that line. Other IPC connections can send requests while one waits.
+
+Run `rust-use wait [--timeout <ms>]` to use the CLI's saved session and revision. It checks
+`hello`, handles app restarts, and saves the returned revision just like `rust-use diff`.
+MCP clients get changes in `act` replies and can run `wait` through the CLI to receive
+changes between actions.
 
 ## Act
 

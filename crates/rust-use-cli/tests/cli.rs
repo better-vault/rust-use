@@ -1,9 +1,9 @@
 //! Drive a live app through independent CLI processes.
 use rust_use_agent::ipc::{Endpoint, Server};
 use rust_use_core::{
-    ActionError, ActionSpec, Args, Behavior, Describe, History, Primitive, Ui, Value,
+    ActionError, ActionSpec, Args, Behavior, ChangeSource, Describe, History, Primitive, Ui, Value,
 };
-use std::{fs, process::Command, sync::mpsc, time::Duration};
+use std::{fs, process::Command, sync::mpsc, thread, time::Duration};
 
 #[derive(Clone)]
 struct Button(bool);
@@ -118,7 +118,7 @@ fn cli_session() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&path, format!("{:016x}:4", replacement.session()))?;
     assert_eq!(run(&["diff"], 0)?, reset);
     fs::write(&path, "3")?;
-    assert_eq!(run(&["diff"], 0)?, reset);
+    assert_eq!(run(&["wait", "--timeout", "2000"], 0)?, reset);
     assert_eq!(fs::read_to_string(&path)?, saved);
 
     drop(guard);
@@ -127,6 +127,53 @@ fn cli_session() -> Result<(), Box<dyn std::error::Error>> {
     assert!(diagnostic.contains("ipc"));
     fs::remove_file(&path)?;
     fs::remove_file(path.with_extension("rev.lock"))?;
+    Ok(())
+}
+
+#[test]
+fn cli_wait_returns_and_saves_the_next_change() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = Endpoint::new(&format!("cli-{}-wait", std::process::id()))?;
+    let ui = Ui::new();
+    let button = ui.mount(Button(false));
+    let (hello, requested) = mpsc::channel();
+    let _server = Server::new(&ui)
+        .endpoint(endpoint.clone())
+        .observe(move |log| {
+            if log.request == "hello" {
+                let _ = hello.send(());
+            }
+        })
+        .spawn()?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rust-use"))
+            .args(["--app", endpoint.name()])
+            .args(args)
+            .output()
+    };
+    assert!(run(&["snapshot"])?.status.success());
+    requested.recv_timeout(Duration::from_secs(1))?;
+    let actor = thread::spawn(move || {
+        assert!(requested.recv_timeout(Duration::from_secs(2)).is_ok());
+        thread::sleep(Duration::from_millis(25));
+        assert!(button.invoke("press", (), ChangeSource::User).is_ok());
+    });
+
+    let reply = run(&["wait", "--timeout", "2000"])?;
+    assert!(actor.join().is_ok());
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert_eq!(reply.stdout, b"rev 2\n@1 button =true !press");
+    let path = endpoint.revision_path();
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        format!("{:016x}:2", ui.session())
+    );
+    assert_eq!(run(&["diff"])?.stdout, b"rev 2");
+    fs::remove_file(path.with_extension("rev.lock"))?;
+    fs::remove_file(path)?;
     Ok(())
 }
 

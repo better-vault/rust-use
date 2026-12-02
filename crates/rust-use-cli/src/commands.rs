@@ -36,7 +36,11 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut client = connect(cli.app.as_deref())?;
-    let is_diff = matches!(cli.command, Command::Diff);
+    let since_request = match cli.command {
+        Command::Diff => Some(("diff", None)),
+        Command::Wait { timeout } => Some(("wait", timeout)),
+        _ => None,
+    };
     let cursor = || Cursor::open(client.endpoint()).map(Some);
     let (mut request, cursor) = match cli.command {
         Command::Mcp => {
@@ -50,7 +54,7 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         } => (snapshot_request(verbose, from, limit), cursor()?),
         Command::Act { atomic, script } => (act_request(&script.join(" "), atomic), cursor()?),
         Command::Undo => ("undo".into(), cursor()?),
-        Command::Diff => ("diff".into(), cursor()?),
+        Command::Diff | Command::Wait { .. } => (String::new(), cursor()?),
         Command::Query {
             target,
             text,
@@ -87,7 +91,7 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let mut state = None;
     if let Some(cursor) = cursor {
         let (session, revision) = parse_hello(&send("hello")?)?;
-        if is_diff {
+        if let Some((command, timeout)) = since_request {
             let since = match cursor.read()? {
                 Some(saved) if saved.session == Some(session) && saved.revision <= revision => {
                     saved.revision
@@ -98,7 +102,10 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 }
                 None => 0,
             };
-            request = format!("diff {since}");
+            request = match timeout {
+                Some(ms) => format!("{command} {since} --timeout {ms}"),
+                None => format!("{command} {since}"),
+            };
         }
         state = Some((cursor, session));
     }

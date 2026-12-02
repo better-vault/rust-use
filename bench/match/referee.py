@@ -2,7 +2,7 @@
 """Run a clocked match through the chess demo's rust-use CLI."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -469,7 +469,7 @@ def play_match(cli, options, players, output, session):
             *(sum(a["tokens"] or 0 for a in all_attempts[color]) for color in COLORS),
         )
 
-    cli.referee("result", result.text)
+    show_result(cli, result.text)
     totals = {}
     for side, times in think_times.items():
         attempts = all_attempts[side]
@@ -495,6 +495,23 @@ def play_match(cli, options, players, output, session):
         "totals": totals,
         "wall_seconds": time.monotonic() - started,
     }
+
+
+def show_result(cli, text):
+    cli.referee("status")
+    cli.referee("result", text)
+
+
+@contextmanager
+def show_abort_result(cli):
+    try:
+        yield
+    except (Exception, KeyboardInterrupt) as error:
+        text = "Match interrupted" if isinstance(error, KeyboardInterrupt) else "Match aborted (referee error)"
+        # The original failure may have left the app unreachable.
+        with suppress(MatchError, OSError, subprocess.SubprocessError):
+            show_result(cli, text)
+        raise
 
 
 def keep_failure_logs(raw, stderr, output):
@@ -716,16 +733,17 @@ def run(options):
     try:
         with tempfile.TemporaryDirectory(dir=sessions, prefix="match-") as session:
             with child([str(DEBUG / "chess-demo")], cwd=ROOT, env=app_env) as app:
-                wait_for_app(cli, app)
-                cli.act("board reset")
-                cli.referee("players", f"{NAMES[players['w']]} | {NAMES[players['b']]}")
-                initial_ms = options.minutes * 60_000
-                cli.referee("clock", initial_ms, initial_ms)
-                cli.referee("tokens", 0, 0)
-                if options.record and (window_id := find_window(app.pid)):
-                    recorder = Recorder(output, window_id)
-                    recorder.thread.start()
-                match = play_match(cli, options, players, output, Path(session))
+                with show_abort_result(cli):
+                    wait_for_app(cli, app)
+                    cli.act("board reset")
+                    cli.referee("players", f"{NAMES[players['w']]} | {NAMES[players['b']]}")
+                    initial_ms = options.minutes * 60_000
+                    cli.referee("clock", initial_ms, initial_ms)
+                    cli.referee("tokens", 0, 0)
+                    if options.record and (window_id := find_window(app.pid)):
+                        recorder = Recorder(output, window_id)
+                        recorder.thread.start()
+                    match = play_match(cli, options, players, output, Path(session))
                 if recorder:
                     recorder.finished.set()
                 write_outputs(output, match)

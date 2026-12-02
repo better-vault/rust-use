@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -161,6 +162,7 @@ class RefereeTests(unittest.TestCase):
         self.assertEqual(match["totals"]["w"]["failed_attempts"], 1)
         self.assertEqual(match["totals"]["w"]["think_ms"], 2_000)
         self.assertEqual(match["result_text"], "½-½ move limit")
+        self.assertEqual(cli.referee.call_args_list[-2:], [call("status"), call("result", "½-½ move limit")])
         self.assertTrue((output / "last-failed.jsonl").exists())
 
     def test_flag_discards_the_move_and_increment(self):
@@ -189,8 +191,21 @@ class RefereeTests(unittest.TestCase):
         self.assertIn(call("clock", 0, 60_000), cli.referee.call_args_list)
         self.assertEqual(match["plies"], [])
         self.assertEqual(match["result_text"], "0-1 White lost on time")
+        self.assertEqual(cli.referee.call_args_list[-2:], [call("status"), call("result", "0-1 White lost on time")])
         self.assertEqual(match["totals"]["w"]["clock_left_ms"], 0)
         self.assertEqual(match["unfinished_turn"]["attempts"], 1)
+
+    def test_abort_clears_status_before_showing_the_result(self):
+        for error, text in (
+            (referee.MatchError("board unavailable"), "Match aborted (referee error)"),
+            (referee.Interrupted(signal.SIGINT), "Match interrupted"),
+        ):
+            with self.subTest(result=text):
+                cli = Mock(spec=referee.ChessCli)
+                with self.assertRaises(type(error)) as raised, referee.show_abort_result(cli):
+                    raise error
+                self.assertIs(raised.exception, error)
+                self.assertEqual(cli.referee.call_args_list, [call("status"), call("result", text)])
 
     def test_watchdog_waits_only_until_the_local_deadline(self):
         output = self.workspace()

@@ -16,6 +16,8 @@ mod press;
 
 mod range;
 
+mod resize;
+
 mod roving_focus;
 
 mod selection;
@@ -36,6 +38,8 @@ mod typeahead;
 
 mod value;
 
+mod viewport;
+
 pub use combobox::Combobox;
 pub use dialog::Dialog;
 pub use drag_drop::DragDrop;
@@ -45,6 +49,7 @@ pub use menu::{Menu, MenuItem};
 pub use popup::Popup;
 pub use press::Press;
 pub use range::Range;
+pub use resize::Resize;
 pub use roving_focus::{Key, Orientation, RovingFocus};
 pub use selection::{Selection, SelectionMode};
 pub use tabs::Tabs;
@@ -55,6 +60,7 @@ pub use transfer::Transfer;
 pub use tree::{Tree, TreeRow};
 pub use typeahead::Typeahead;
 pub use value::Field;
+pub use viewport::Viewport;
 
 use crate::{ActionError, ActionSpec, Args, ParamSpec, Value};
 
@@ -86,6 +92,20 @@ const fn param_opt(name: &'static str, ty: &'static str) -> ParamSpec {
 
 const fn action(name: &'static str, doc: &'static str, params: &'static [ParamSpec]) -> ActionSpec {
     ActionSpec::new(name, doc, params)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn number(value: f64) -> Value {
+    // The upper bounds are exclusive because MAX rounds up when cast to f64.
+    if value.fract() == 0.0 {
+        if (0.0..18_446_744_073_709_551_616.0).contains(&value) {
+            return Value::from(value as u64);
+        }
+        if (-9_223_372_036_854_775_808.0..0.0).contains(&value) {
+            return Value::from(value as i64);
+        }
+    }
+    Value::from(value)
 }
 
 fn dispatch(

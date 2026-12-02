@@ -632,6 +632,68 @@ fn roving_focus() -> Result<(), InvokeError> {
 
 #[cfg(feature = "agent")]
 #[test]
+fn viewport_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let viewport = Mounted::new(Viewport::new(10.0));
+    let agent = viewport.ui.agent();
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 1\n@1 control rows=0 !scroll_to(index:int)"
+    );
+    viewport.control.update(ChangeSource::User, |control| {
+        control.input.set_rows(10);
+        control.input.set_height(25.0);
+    });
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 2\n@1 control rows=10 top=0 !scroll_to(index:int)"
+    );
+    assert_eq!(
+        agent.act("@1 scroll_to 9")?.to_string(),
+        "ok\nrev 3\n@1 control rows=10 top=7 bottom !scroll_to(index:int)"
+    );
+    assert_eq!(
+        viewport
+            .control
+            .read(|control| control.input.visible_range()),
+        Some(7..10)
+    );
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 3\n@1 control rows=10 top=7 bottom !scroll_to(index:int)"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn resize_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let resize = Mounted::new(
+        Resize::new(300.0)
+            .pane("sidebar", 100.25, 50.0, 125.0)
+            .pane("content", 199.75, 175.0, 250.0),
+    );
+    let agent = resize.ui.agent();
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 1\n@1 control sidebar=100 content=200 !set(pane,size:float)"
+    );
+    assert_eq!(
+        agent.act("@1 set sidebar 115.5")?.to_string(),
+        "ok\n=> 1 115.5\nrev 2\n@1 control sidebar=116 content=185 !set(pane,size:float)"
+    );
+    assert_eq!(
+        agent.act("@1 set sidebar 130")?.to_string(),
+        "ok\n=> 1 125\nrev 3\n@1 control sidebar=125 content=175 !set(pane,size:float)"
+    );
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 3\n@1 control sidebar=125 content=175 !set(pane,size:float)"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+#[test]
 fn file_tree() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Default)]
     struct FileData;

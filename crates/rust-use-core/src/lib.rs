@@ -23,8 +23,8 @@ pub use action::{ActionRequest, ActionSpec, ChangeSource, Decision, ParamSpec};
 pub use behavior::{Behavior, Page, Primitive, Query};
 pub use behaviors::{
     Combobox, Dialog, DragDrop, Field, InlineEdit, Key, List, Menu, MenuItem, Orientation, Popup,
-    Press, Range, RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast, ToastLevel,
-    ToastMessage, Toggle, Transfer, Tree, TreeRow, Typeahead,
+    Press, Range, Resize, RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast,
+    ToastLevel, ToastMessage, Toggle, Transfer, Tree, TreeRow, Typeahead, Viewport,
 };
 pub use describe::Describe;
 pub use error::{ActionError, InvokeError, ResolveError};

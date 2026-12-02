@@ -99,9 +99,9 @@ pub use rust_use_core::{
     ActionError, ActionRequest, ActionSpec, Approvals, Args, Behavior, ChangeEvent, ChangeKind,
     ChangeSet, ChangeSource, Combobox, ComponentId, ComponentInfo, Decision, Describe, Dialog,
     DragDrop, Field, Handle, InlineEdit, InvokeError, Key, List, Menu, MenuItem, Orientation, Page,
-    ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref, ResolveError,
+    ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref, Resize, ResolveError,
     RovingFocus, Selection, SelectionMode, Subscription, Tabs, TextInput, Toast, ToastLevel,
-    ToastMessage, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value,
+    ToastMessage, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value, Viewport,
 };
 
 #[cfg(feature = "agent")]
@@ -166,8 +166,8 @@ pub mod prelude {
         ActionError, ActionSpec, Approvals, Args, Behavior, ChangeSource, Combobox, ComponentId,
         Decision, Describe, Dialog, DragDrop, Field, Handle, InlineEdit, Key, List, Menu, MenuItem,
         Orientation, Page, ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref,
-        RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast, ToastLevel, Toggle,
-        Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value,
+        Resize, RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast, ToastLevel, Toggle,
+        Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value, Viewport,
     };
     #[cfg(feature = "gpui")]
     pub use crate::{HandleExt, UiBinding, UiExt};

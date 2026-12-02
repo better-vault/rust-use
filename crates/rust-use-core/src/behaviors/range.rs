@@ -1,4 +1,4 @@
-use super::{action, dispatch_value, param};
+use super::{action, dispatch_value, number, param};
 use crate::{ActionError, ActionSpec, Args, Behavior, Describe, Value};
 
 /// A bounded numeric value or an ordered span within the same bounds.
@@ -131,20 +131,6 @@ impl Range {
             value
         }
     }
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn number(value: f64) -> Value {
-    // The upper bounds are exclusive because MAX rounds up when cast to f64.
-    if value.fract() == 0.0 {
-        if (0.0..18_446_744_073_709_551_616.0).contains(&value) {
-            return Value::from(value as u64);
-        }
-        if (-9_223_372_036_854_775_808.0..0.0).contains(&value) {
-            return Value::from(value as i64);
-        }
-    }
-    Value::from(value)
 }
 
 const ACTIONS: [ActionSpec; 2] = [

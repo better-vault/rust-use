@@ -699,6 +699,51 @@ fn popup() -> Result<(), InvokeError> {
     menu.check(&Describe::new(), &["open"])
 }
 
+#[cfg(feature = "agent")]
+#[test]
+fn menu_agent() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Primitive)]
+    #[primitive(no_actions)]
+    struct MainMenu {
+        #[behavior]
+        menu: Menu,
+    }
+
+    let ui = Ui::new();
+    let main = ui
+        .mount(MainMenu {
+            menu: Menu::new()
+                .item_with("File/Export/PDF", Some("⌘P"), true)
+                .item("Edit/Undo"),
+        })
+        .label("Main");
+    let agent = ui.agent();
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 2\n@1 main-menu \"Main\" n=2 !choose(path) !open ?query"
+    );
+    agent.act("Main choose File/Export/PDF")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 3\n@1 main-menu \"Main\" last=File/Export/PDF n=2 !choose(path) !open ?query"
+    );
+    assert_eq!(
+        main.read(|main| main.menu.last_chosen().map(str::to_owned)),
+        Some(Some("File/Export/PDF".into()))
+    );
+    agent.act("Main open")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 4\n@1 main-menu \"Main\" open last=File/Export/PDF n=2 !choose(path) !close ?query"
+    );
+    agent.act("Main close")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 5\n@1 main-menu \"Main\" last=File/Export/PDF n=2 !choose(path) !open ?query"
+    );
+    Ok(())
+}
+
 #[test]
 fn dialog_typed() -> Result<(), Box<dyn std::error::Error>> {
     let answers = Arc::new(std::sync::Mutex::new(Vec::new()));

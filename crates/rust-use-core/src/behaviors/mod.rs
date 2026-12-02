@@ -8,6 +8,8 @@ mod inline_edit;
 
 mod list;
 
+mod menu;
+
 mod popup;
 
 mod press;
@@ -39,6 +41,7 @@ pub use dialog::Dialog;
 pub use drag_drop::DragDrop;
 pub use inline_edit::InlineEdit;
 pub use list::List;
+pub use menu::{Menu, MenuItem};
 pub use popup::Popup;
 pub use press::Press;
 pub use range::Range;
@@ -56,6 +59,10 @@ pub use value::Field;
 use crate::{ActionError, ActionSpec, Args, ParamSpec, Value};
 
 type TextValidator = dyn Fn(&str) -> Result<(), String> + Send;
+
+fn valid_path(path: &str) -> bool {
+    path.split('/').all(|label| !label.is_empty())
+}
 
 fn validate_text(
     validator: Option<&TextValidator>,

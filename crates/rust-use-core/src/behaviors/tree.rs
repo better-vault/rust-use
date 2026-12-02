@@ -1,4 +1,4 @@
-use super::{action, dispatch, param, param_opt};
+use super::{action, dispatch, param, param_opt, valid_path};
 use crate::{ActionError, ActionSpec, Args, Behavior, Describe, Page, Query, Value};
 
 #[derive(Debug, Clone)]
@@ -354,10 +354,6 @@ impl<T> Tree<T> {
             None
         })
     }
-}
-
-fn valid_path(path: &str) -> bool {
-    path.split('/').all(|label| !label.is_empty())
 }
 
 fn split_parent(path: &str) -> (&str, &str) {

@@ -116,15 +116,12 @@ impl Metrics {
     }
 
     pub(crate) fn observe(&self, log: &RequestLog<'_>) {
-        if log.request.split_whitespace().next() == Some("metrics") {
-            return;
-        }
-        let mut view = self.lock();
-        let kind = if log.request.split_whitespace().next() == Some("a11y") {
-            Transport::Baseline
-        } else {
-            Transport::Native
+        let kind = match log.request.split_whitespace().next() {
+            Some("metrics" | "referee") => return,
+            Some("a11y") => Transport::Baseline,
+            _ => Transport::Native,
         };
+        let mut view = self.lock();
         view.last = Some(kind);
         view.last_request = Some(Instant::now());
         let traffic = match kind {
@@ -161,7 +158,14 @@ mod tests {
     #[test]
     fn aggregate_bytes_and_latency_before_rounding() {
         let metrics = Metrics::default();
-        for (request, micros) in [("diff", 1), ("diff", 4), (" a11y tree", 6)] {
+        for (request, micros) in [
+            ("diff", 1),
+            ("diff", 4),
+            (" a11y tree", 6),
+            ("metrics", 100),
+            (" referee state", 100),
+            ("referee invalid", 100),
+        ] {
             metrics.observe(&RequestLog {
                 request,
                 reply: "é",

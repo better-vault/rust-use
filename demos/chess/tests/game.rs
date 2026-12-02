@@ -60,7 +60,7 @@ fn starting_snapshot_and_undo() -> TestResult {
     let start = agent.snapshot().to_string();
     assert_eq!(
         start,
-        "rev 2\n@1 board \"Chess board\" =\"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\" turn=w !move(uci) !reset"
+        "rev 4\n@1 board \"Chess board\" =\"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\" turn=w !move(uci) !reset"
     );
     assert!(agent.act("board undo").is_err());
     let err = agent
@@ -122,6 +122,12 @@ fn ipc_accounts_for_each_payload() -> TestResult {
     let mut app = ChessApp::new();
     app.serve(&name)?;
     let mut client = Client::connect(&Endpoint::new(&name)?)?;
+    assert_eq!(client.request("referee clock 60000 70000")?, "ok");
+    assert_eq!(
+        serde_json::from_str::<Value>(&client.request("referee state")?)?,
+        json!({"white_ms": 60000, "black_ms": 70000, "running": null, "result": null})
+    );
+    assert!(client.request("referee start x")?.starts_with("err "));
     let act = "act board move e2e4";
     let reply = client.request(act)?;
     assert!(reply.starts_with("ok\n=> 1 e4\n"));

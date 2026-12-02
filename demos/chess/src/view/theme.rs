@@ -14,6 +14,10 @@ pub(super) const TEXT: u32 = 0xE8_E6_E3;
 
 pub(super) const MUTED: u32 = 0x9A_98_94;
 
+pub(super) const BLACK_PLAYER: u32 = 0x18_17_16_u32;
+
+pub(super) const LOW_TIME: u32 = 0xE0_6C_5A;
+
 pub(super) const SELECTED: u32 = 0xFFFF_3380;
 
 pub(super) const LAST_MOVE: u32 = 0xFFFF_3359;

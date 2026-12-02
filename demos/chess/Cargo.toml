@@ -22,6 +22,7 @@ rust-use = { path = "../../crates/rust-use", features = ["ipc"] }
 cozy-chess = "0.3"
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 usvg = { version = "0.45", default-features = false }

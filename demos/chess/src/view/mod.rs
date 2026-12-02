@@ -50,16 +50,17 @@ impl ChessWindow {
                 }
             }
         });
-        // Keep the run timer moving while a timed run is in progress.
+        // Refresh the live match clocks and the benchmark timer.
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
                 let running = this.update(cx, |this, cx| {
-                    let finished = this.game.board.read(|b| !b.can_play()).unwrap_or(true);
-                    let timing = this.game.metrics.snapshot().started.is_some();
-                    if timing && !finished {
+                    let match_running = this.game.match_state.read(|m| m.running.is_some());
+                    let benchmark_running = this.game.metrics.snapshot().started.is_some()
+                        && this.game.board.read(chess_demo::Board::can_play) == Some(true);
+                    if match_running == Some(true) || benchmark_running {
                         cx.notify();
                     }
                 });

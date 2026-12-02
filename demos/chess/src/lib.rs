@@ -7,6 +7,8 @@ pub mod board;
 
 pub mod games;
 
+pub mod match_state;
+
 pub mod metrics;
 
 pub use app::ChessApp;

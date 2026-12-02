@@ -35,6 +35,7 @@ rust-use-tauri = { workspace = true, optional = true }
 default = ["macros", "agent"]
 macros = ["dep:rust-use-macros"]
 agent = ["dep:rust-use-agent"]
+testing = ["agent"]
 gpui = ["agent", "macros", "dep:gpui", "dep:rust-use-gpui"]
 tauri = ["agent", "dep:rust-use-tauri"]
 ipc = ["agent", "rust-use-agent/ipc", "rust-use-tauri?/ipc"]

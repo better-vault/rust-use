@@ -18,6 +18,7 @@
 //! | --- | --- | --- |
 //! | `macros` | ✓ | [`Primitive`](macro@Primitive) and [`actions`] |
 //! | `agent` | ✓ | the agent bridge: [`agent`] (`snapshot`, `diff`, `act`, `query`, `allow`) |
+//! | `testing` | | harness and assertions for component tests, as `rust_use::testing` |
 //! | `gpui` | | the GPUI adapter, as `rust_use::gpui` |
 //! | `tauri` | | the Tauri plugin, as `rust_use::tauri` |
 //! | `ipc` | | a local socket server and client so out-of-process agents reach a running app |
@@ -116,6 +117,8 @@ pub use rust_use_agent::{
     ActError, ActOutcome, Agent, Diff, QueryOutcome, Script, Snapshot, SnapshotMore,
     SnapshotOptions, Step, UiAgentExt, step,
 };
+#[cfg(feature = "testing")]
+pub mod testing;
 #[cfg(feature = "gpui")]
 pub use rust_use_gpui as gpui;
 #[cfg(feature = "gpui")]

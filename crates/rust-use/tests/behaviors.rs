@@ -2,6 +2,8 @@
 #![cfg(feature = "macros")]
 
 use rust_use::prelude::*;
+#[cfg(feature = "testing")]
+use rust_use::testing::*;
 use rust_use::{InvokeError, ToastMessage};
 use serde_json::json;
 use std::sync::{
@@ -40,6 +42,13 @@ impl<B: Behavior> Mounted<B> {
         );
         Ok(())
     }
+}
+
+#[cfg(feature = "testing")]
+fn mount_control<B: Behavior>(input: B) -> (Harness, Handle<Control<B>>) {
+    let h = Harness::new();
+    let control = h.ui.mount(Control { input });
+    (h, control)
 }
 
 #[test]
@@ -82,9 +91,9 @@ fn field() -> Result<(), InvokeError> {
     field.check(Describe::new().value(12), &["set"])
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
+fn text_input_agent() {
     #[derive(Primitive)]
     #[primitive(no_actions)]
     struct Search {
@@ -92,27 +101,25 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
         input: TextInput,
     }
 
-    let ui = Ui::new();
-    let search = ui
-        .mount(Search {
-            input: TextInput::new()
-                .max_len(8)
-                .placeholder("Enter a search")
-                .validate(|text| {
-                    if text == "bad" {
-                        Err("choose another term".into())
-                    } else {
-                        Ok(())
-                    }
-                }),
-        })
-        .label("Search");
-    let agent = ui.agent();
+    let h = Harness::new();
+    let input = TextInput::new()
+        .max_len(8)
+        .placeholder("Enter a search")
+        .validate(|text| {
+            if text == "bad" {
+                Err("choose another term".into())
+            } else {
+                Ok(())
+            }
+        });
+    let search = h.mount(Search { input }, "Search");
+    let agent = h.ui.agent();
     let empty_line = concat!(
         "@1 search \"Search\" =\"\" max=8 ",
         "!set(text) !insert(at:int,text) !select(from:int,to:int) !submit"
     );
-    assert_eq!(agent.snapshot().to_string(), format!("rev 2\n{empty_line}"));
+    assert_eq!(h.ui.revision(), 2);
+    assert_line!(h, "Search", empty_line);
     assert!(matches!(
         agent.act("Search clear"),
         Err(rust_use::ActError::Step {
@@ -121,16 +128,18 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
         }) if name == "clear"
     ));
 
-    agent.act("Search set héllo\nSearch insert 1 🦀\nSearch select 1 3")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
+    h.act_ok("Search set héllo\nSearch insert 1 🦀\nSearch select 1 3");
+    assert_eq!(h.ui.revision(), 6);
+    assert_line!(
+        h,
+        "Search",
         concat!(
-            "rev 6\n@1 search \"Search\" =\"h🦀éllo\" sel=[1,3] max=8 ",
+            "@1 search \"Search\" =\"h🦀éllo\" sel=[1,3] max=8 ",
             "!set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
         )
     );
     assert_eq!(
-        agent.act("Search submit")?.values,
+        h.act_ok("Search submit").values,
         vec![(1, json!("h🦀éllo"))]
     );
     assert!(matches!(
@@ -166,22 +175,19 @@ fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }) if reason == "choose another term" && diff.to_string() == rejected_snapshot
     ));
-    assert_eq!(agent.snapshot().to_string(), rejected_snapshot);
-    agent.act("Search clear")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        format!("rev 10\n{empty_line}")
-    );
+    assert_eq!(h.snapshot(), rejected_snapshot);
+    h.act_ok("Search clear");
+    assert_eq!(h.ui.revision(), 10);
+    assert_line!(h, "Search", empty_line);
     assert_eq!(
         search.read(|search| search.input.history().to_vec()),
         Some(vec!["h🦀éllo".into()])
     );
-    Ok(())
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
+fn inline_edit_agent() {
     let mut input = InlineEdit::new("original").validate(|text| {
         if text.is_empty() {
             Err("name is required".into())
@@ -191,12 +197,10 @@ fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
     });
     input.begin();
     input.set_draft("private draft");
-    let editor = Mounted::new(input);
-    let agent = editor.ui.agent();
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 1\n@1 control =original editing !edit(text) !cancel"
-    );
+    let (h, editor) = mount_control(input);
+    let agent = h.ui.agent();
+    assert_eq!(h.ui.revision(), 1);
+    assert_line!(h, "@1", "@1 control =original editing !edit(text) !cancel");
     let rejected_snapshot =
         "rev 2\n@1 control =original editing error=\"name is required\" !edit(text) !cancel";
     assert!(matches!(
@@ -207,12 +211,10 @@ fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }) if reason == "name is required" && diff.to_string() == rejected_snapshot
     ));
-    assert_eq!(agent.snapshot().to_string(), rejected_snapshot);
-    agent.act("@1 cancel")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 control =original !edit(text)"
-    );
+    assert_eq!(h.snapshot(), rejected_snapshot);
+    h.act_ok("@1 cancel");
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(h, "@1", "@1 control =original !edit(text)");
     assert!(matches!(
         agent.act("@1 cancel"),
         Err(rust_use::ActError::Step {
@@ -220,20 +222,17 @@ fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }) if name == "cancel"
     ));
-    editor.control.update(ChangeSource::User, |control| {
+    editor.update(ChangeSource::User, |control| {
         control.input.begin();
         control.input.set_draft("another draft");
     });
-    agent.act("@1 edit updated")?;
+    h.act_ok("@1 edit updated");
+    assert_eq!(h.ui.revision(), 6);
+    assert_line!(h, "@1", "@1 control =updated !edit(text)");
     assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 6\n@1 control =updated !edit(text)"
-    );
-    assert_eq!(
-        editor.control.read(|control| control.input.is_editing()),
+        editor.read(|control| control.input.is_editing()),
         Some(false)
     );
-    Ok(())
 }
 
 #[test]
@@ -392,25 +391,18 @@ fn tabs() -> Result<(), ActionError> {
     Ok(())
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn tabs_agent() -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Mounted::new(Tabs::new(["a", "b", "c"]));
-    let agent = settings.ui.agent();
-    agent.act("@1 select b")?;
+fn tabs_agent() {
+    let (h, settings) = mount_control(Tabs::new(["a", "b", "c"]));
+    h.act_ok("@1 select b");
+    assert_eq!(h.ui.revision(), 2);
+    assert_line!(h, "@1", "@1 control =b tabs=[a,b,c] !select(tab)");
     assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 2\n@1 control =b tabs=[a,b,c] !select(tab)"
+        h.act_err("@1 select d").lines().next(),
+        Some(r#"err 1 @1 select d: unknown tab `d` (available: ["a", "b", "c"])"#)
     );
-    assert_eq!(
-        agent.act("@1 select d").err().map(|err| err.to_string()),
-        Some("step 1: unknown tab `d` (available: [\"a\", \"b\", \"c\"])".into())
-    );
-    assert_eq!(
-        settings.control.read(|c| c.input.is_visible("b")),
-        Some(true)
-    );
-    Ok(())
+    assert_eq!(settings.read(|c| c.input.is_visible("b")), Some(true));
 }
 
 #[test]
@@ -634,71 +626,64 @@ fn roving_focus() -> Result<(), InvokeError> {
     focus.check(Describe::new().attr("focus", 1), &["focus"])
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn viewport_agent() -> Result<(), Box<dyn std::error::Error>> {
-    let viewport = Mounted::new(Viewport::new(10.0));
-    let agent = viewport.ui.agent();
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 1\n@1 control rows=0 !scroll_to(index:int)"
-    );
-    viewport.control.update(ChangeSource::User, |control| {
+fn viewport_agent() {
+    let (h, viewport) = mount_control(Viewport::new(10.0));
+    assert_eq!(h.ui.revision(), 1);
+    assert_line!(h, "@1", "@1 control rows=0 !scroll_to(index:int)");
+    viewport.update(ChangeSource::User, |control| {
         control.input.set_rows(10);
         control.input.set_height(25.0);
     });
+    assert_eq!(h.ui.revision(), 2);
+    assert_line!(h, "@1", "@1 control rows=10 top=0 !scroll_to(index:int)");
+    let bottom = "@1 control rows=10 top=7 bottom !scroll_to(index:int)";
     assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 2\n@1 control rows=10 top=0 !scroll_to(index:int)"
+        h.act_ok("@1 scroll_to 9").to_string(),
+        format!("ok\nrev 3\n{bottom}")
     );
     assert_eq!(
-        agent.act("@1 scroll_to 9")?.to_string(),
-        "ok\nrev 3\n@1 control rows=10 top=7 bottom !scroll_to(index:int)"
-    );
-    assert_eq!(
-        viewport
-            .control
-            .read(|control| control.input.visible_range()),
+        viewport.read(|control| control.input.visible_range()),
         Some(7..10)
     );
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 control rows=10 top=7 bottom !scroll_to(index:int)"
-    );
-    Ok(())
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(h, "@1", bottom);
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn resize_agent() -> Result<(), Box<dyn std::error::Error>> {
-    let resize = Mounted::new(
+fn resize_agent() {
+    let (h, _) = mount_control(
         Resize::new(300.0)
             .pane("sidebar", 100.25, 50.0, 125.0)
             .pane("content", 199.75, 175.0, 250.0),
     );
-    let agent = resize.ui.agent();
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 1\n@1 control sidebar=100 content=200 !set(pane,size:float)"
+    assert_eq!(h.ui.revision(), 1);
+    assert_line!(
+        h,
+        "@1",
+        "@1 control sidebar=100 content=200 !set(pane,size:float)"
     );
     assert_eq!(
-        agent.act("@1 set sidebar 115.5")?.to_string(),
+        h.act_ok("@1 set sidebar 115.5").to_string(),
         "ok\n=> 1 115.5\nrev 2\n@1 control sidebar=116 content=185 !set(pane,size:float)"
     );
     assert_eq!(
-        agent.act("@1 set sidebar 130")?.to_string(),
+        h.act_ok("@1 set sidebar 130").to_string(),
         "ok\n=> 1 125\nrev 3\n@1 control sidebar=125 content=175 !set(pane,size:float)"
     );
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 control sidebar=125 content=175 !set(pane,size:float)"
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(
+        h,
+        "@1",
+        "@1 control sidebar=125 content=175 !set(pane,size:float)"
     );
-    Ok(())
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn file_tree() -> Result<(), Box<dyn std::error::Error>> {
+fn file_tree() {
     #[derive(Default)]
     struct FileData;
 
@@ -709,24 +694,23 @@ fn file_tree() -> Result<(), Box<dyn std::error::Error>> {
         tree: Tree<FileData>,
     }
 
-    let ui = Ui::new();
-    let files = ui
-        .mount(FileTree {
-            tree: Tree::from_paths(["src/agent/format.rs", "src/lib.rs", "README.md"]),
-        })
-        .label("files");
-    let agent = ui.agent();
+    let h = Harness::new();
+    let tree = Tree::from_paths(["src/agent/format.rs", "src/lib.rs", "README.md"]);
+    let files = h.mount(FileTree { tree }, "files");
+    let agent = h.ui.agent();
     assert_eq!(
         agent.handle("query files format"),
         "src/agent/format.rs\ntotal 1"
     );
     assert_eq!(files.read(|f| f.tree.is_expanded("src")), Some(false));
 
-    agent.act("files select src/agent/format.rs")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
+    h.act_ok("files select src/agent/format.rs");
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(
+        h,
+        "files",
         concat!(
-            "rev 3\n@1 file-tree \"files\" sel=src/agent/format.rs open=2 ",
+            "@1 file-tree \"files\" sel=src/agent/format.rs open=2 ",
             "!expand(path) !collapse(path) !select(path) !move(path,parent,at:int?) ?query"
         )
     );
@@ -734,12 +718,11 @@ fn file_tree() -> Result<(), Box<dyn std::error::Error>> {
         files.read(|f| f.tree.selected().map(str::to_owned)),
         Some(Some("src/agent/format.rs".into()))
     );
-    agent.act(r#"files move src/agent "" 0"#)?;
+    h.act_ok(r#"files move src/agent "" 0"#);
     assert_eq!(
         files.read(|f| f.tree.selected().map(str::to_owned)),
         Some(Some("agent/format.rs".into()))
     );
-    Ok(())
 }
 
 #[test]
@@ -765,9 +748,9 @@ fn popup() -> Result<(), InvokeError> {
     menu.check(&Describe::new(), &["open"])
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn menu_agent() -> Result<(), Box<dyn std::error::Error>> {
+fn menu_agent() {
     #[derive(Primitive)]
     #[primitive(no_actions)]
     struct MainMenu {
@@ -775,39 +758,29 @@ fn menu_agent() -> Result<(), Box<dyn std::error::Error>> {
         menu: Menu,
     }
 
-    let ui = Ui::new();
-    let main = ui
-        .mount(MainMenu {
-            menu: Menu::new()
-                .item_with("File/Export/PDF", Some("⌘P"), true)
-                .item("Edit/Undo"),
-        })
-        .label("Main");
-    let agent = ui.agent();
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 2\n@1 main-menu \"Main\" n=2 !choose(path) !open ?query"
-    );
-    agent.act("Main choose File/Export/PDF")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 main-menu \"Main\" last=File/Export/PDF n=2 !choose(path) !open ?query"
-    );
+    let h = Harness::new();
+    let menu = Menu::new()
+        .item_with("File/Export/PDF", Some("⌘P"), true)
+        .item("Edit/Undo");
+    let main = h.mount(MainMenu { menu }, "Main");
+    assert_eq!(h.ui.revision(), 2);
+    let initial = r#"@1 main-menu "Main" n=2 !choose(path) !open ?query"#;
+    assert_line!(h, "Main", initial);
+    h.act_ok("Main choose File/Export/PDF");
+    let closed = r#"@1 main-menu "Main" last=File/Export/PDF n=2 !choose(path) !open ?query"#;
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(h, "Main", closed);
     assert_eq!(
         main.read(|main| main.menu.last_chosen().map(str::to_owned)),
         Some(Some("File/Export/PDF".into()))
     );
-    agent.act("Main open")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 4\n@1 main-menu \"Main\" open last=File/Export/PDF n=2 !choose(path) !close ?query"
-    );
-    agent.act("Main close")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 5\n@1 main-menu \"Main\" last=File/Export/PDF n=2 !choose(path) !open ?query"
-    );
-    Ok(())
+    h.act_ok("Main open");
+    let open = r#"@1 main-menu "Main" open last=File/Export/PDF n=2 !choose(path) !close ?query"#;
+    assert_eq!(h.ui.revision(), 4);
+    assert_line!(h, "Main", open);
+    h.act_ok("Main close");
+    assert_eq!(h.ui.revision(), 5);
+    assert_line!(h, "Main", closed);
 }
 
 #[test]
@@ -850,9 +823,9 @@ fn dialog_typed() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
+fn dialog_agent() {
     #[derive(Primitive)]
     #[primitive(no_actions)]
     struct ConfirmDelete {
@@ -860,13 +833,14 @@ fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
         dialog: Dialog,
     }
 
-    let ui = Ui::new();
+    let h = Harness::new();
     let mut dialog = Dialog::new();
     dialog.open(None);
-    let prompt = ui.mount(ConfirmDelete { dialog }).label("Delete?");
-    let agent = ui.agent();
+    let prompt = h.mount(ConfirmDelete { dialog }, "Delete?");
+    let agent = h.ui.agent();
     let open = r#"@1 confirm-delete "Delete?" open !confirm !cancel"#;
-    assert_eq!(agent.snapshot().to_string(), format!("rev 2\n{open}"));
+    assert_eq!(h.ui.revision(), 2);
+    assert_line!(h, "Delete?", open);
     assert!(matches!(
         agent.act("@1 open"),
         Err(rust_use::ActError::Step {
@@ -874,11 +848,9 @@ fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
             ..
         })
     ));
-    agent.act("@1 confirm")?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 confirm-delete \"Delete?\" result=true"
-    );
+    h.act_ok("@1 confirm");
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(h, "Delete?", "@1 confirm-delete \"Delete?\" result=true");
     for action in ["confirm", "cancel"] {
         assert!(matches!(
             agent.act(format!("@1 {action}")),
@@ -889,18 +861,16 @@ fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     prompt.update(ChangeSource::User, |prompt| prompt.dialog.open(None));
-    assert_eq!(agent.snapshot().to_string(), format!("rev 6\n{open}"));
-    agent.act("@1 cancel")?;
+    assert_eq!(h.ui.revision(), 6);
+    assert_line!(h, "Delete?", open);
+    h.act_ok("@1 cancel");
     let snapshot = agent.snapshot();
-    assert_eq!(
-        snapshot.to_string(),
-        "rev 7\n@1 confirm-delete \"Delete?\" result=false"
-    );
+    assert_eq!(snapshot.revision, 7);
+    assert_line!(h, "Delete?", r#"@1 confirm-delete "Delete?" result=false"#);
     assert_eq!(
         snapshot.to_json()["components"][0]["attrs"]["result"],
         false
     );
-    Ok(())
 }
 
 #[test]
@@ -993,16 +963,16 @@ fn toast_query() -> Result<(), InvokeError> {
     Ok(())
 }
 
-#[cfg(feature = "agent")]
+#[cfg(feature = "testing")]
 #[test]
-fn toast_agent() -> Result<(), Box<dyn std::error::Error>> {
+fn toast_agent() {
     let mut toast = Toast::new();
     toast.push("Working", ToastLevel::Info, None);
     let newest = toast.push("Saved", ToastLevel::Success, None);
-    let toast = Mounted::new(toast);
-    let agent = toast.ui.agent();
+    let (h, _) = mount_control(toast);
+    let agent = h.ui.agent();
     assert_eq!(
-        agent.snapshot().to_string(),
+        h.snapshot(),
         "rev 1\n@1 control =\"success: Saved\" n=2 !dismiss(id:int) !dismiss_all ?query"
     );
     assert_eq!(
@@ -1016,13 +986,16 @@ fn toast_agent() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }) if reason == "no message 999"
     ));
-    agent.act(format!("@1 dismiss {newest}"))?;
-    assert_eq!(
-        agent.snapshot().to_string(),
-        "rev 3\n@1 control =\"info: Working\" n=1 !dismiss(id:int) !dismiss_all ?query"
+    h.act_ok(&format!("@1 dismiss {newest}"));
+    assert_eq!(h.ui.revision(), 3);
+    assert_line!(
+        h,
+        "@1",
+        "@1 control =\"info: Working\" n=1 !dismiss(id:int) !dismiss_all ?query"
     );
-    agent.act("@1 dismiss_all")?;
-    assert_eq!(agent.snapshot().to_string(), "rev 4\n@1 control ?query");
+    h.act_ok("@1 dismiss_all");
+    assert_eq!(h.ui.revision(), 4);
+    assert_line!(h, "@1", "@1 control ?query");
     for command in ["dismiss 1", "dismiss_all"] {
         assert!(matches!(
             agent.act(format!("@1 {command}")),
@@ -1032,7 +1005,6 @@ fn toast_agent() -> Result<(), Box<dyn std::error::Error>> {
             })
         ));
     }
-    Ok(())
 }
 
 #[test]

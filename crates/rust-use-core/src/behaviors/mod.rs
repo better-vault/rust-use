@@ -2,6 +2,8 @@ mod combobox;
 
 mod drag_drop;
 
+mod inline_edit;
+
 mod list;
 
 mod popup;
@@ -16,6 +18,8 @@ mod selection;
 
 mod tabs;
 
+mod text_input;
+
 mod toggle;
 
 mod transfer;
@@ -28,6 +32,7 @@ mod value;
 
 pub use combobox::Combobox;
 pub use drag_drop::DragDrop;
+pub use inline_edit::InlineEdit;
 pub use list::List;
 pub use popup::Popup;
 pub use press::Press;
@@ -35,6 +40,7 @@ pub use range::Range;
 pub use roving_focus::{Key, Orientation, RovingFocus};
 pub use selection::{Selection, SelectionMode};
 pub use tabs::Tabs;
+pub use text_input::TextInput;
 pub use toggle::Toggle;
 pub use transfer::Transfer;
 pub use tree::{Tree, TreeRow};
@@ -42,6 +48,20 @@ pub use typeahead::Typeahead;
 pub use value::Field;
 
 use crate::{ActionError, ActionSpec, Args, ParamSpec, Value};
+
+type TextValidator = dyn Fn(&str) -> Result<(), String> + Send;
+
+fn validate_text(
+    validator: Option<&TextValidator>,
+    error: &mut Option<String>,
+    text: &str,
+) -> Result<(), ActionError> {
+    *error = validator.and_then(|validate| validate(text).err());
+    match error {
+        Some(message) => Err(ActionError::Rejected(message.clone())),
+        None => Ok(()),
+    }
+}
 
 const fn param(name: &'static str, ty: &'static str) -> ParamSpec {
     ParamSpec::new(name, ty)

@@ -80,6 +80,157 @@ fn field() -> Result<(), InvokeError> {
     );
     field.check(Describe::new().value(12), &["set"])
 }
+
+#[cfg(feature = "agent")]
+#[test]
+fn text_input_agent() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Primitive)]
+    #[primitive(no_actions)]
+    struct Search {
+        #[behavior]
+        input: TextInput,
+    }
+
+    let ui = Ui::new();
+    let search = ui
+        .mount(Search {
+            input: TextInput::new()
+                .max_len(8)
+                .placeholder("Enter a search")
+                .validate(|text| {
+                    if text == "bad" {
+                        Err("choose another term".into())
+                    } else {
+                        Ok(())
+                    }
+                }),
+        })
+        .label("Search");
+    let agent = ui.agent();
+    let empty_line = concat!(
+        "@1 search \"Search\" =\"\" max=8 ",
+        "!set(text) !insert(at:int,text) !select(from:int,to:int) !submit"
+    );
+    assert_eq!(agent.snapshot().to_string(), format!("rev 2\n{empty_line}"));
+    assert!(matches!(
+        agent.act("Search clear"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Disabled(name)),
+            ..
+        }) if name == "clear"
+    ));
+
+    agent.act("Search set héllo\nSearch insert 1 🦀\nSearch select 1 3")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        concat!(
+            "rev 5\n@1 search \"Search\" =\"h🦀éllo\" sel=[1,3] max=8 ",
+            "!set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
+        )
+    );
+    assert_eq!(
+        agent.act("Search submit")?.values,
+        vec![(1, json!("h🦀éllo"))]
+    );
+    assert!(matches!(
+        agent.act("Search set abcdefghi"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Rejected(reason)),
+            diff,
+            ..
+        }) if reason == "too long: max 8 characters" && diff.changed.is_empty()
+    ));
+
+    let agent = agent.allow(|request| {
+        request.action != "set"
+            || request.args.as_slice().first().and_then(Value::as_str) != Some("denied")
+    });
+    assert!(matches!(
+        agent.act("Search set denied"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Denied(_),
+            ..
+        })
+    ));
+    let rejected_snapshot = concat!(
+        "rev 7\n@1 search \"Search\" =bad error=\"choose another term\" max=8 ",
+        "!set(text) !insert(at:int,text) !select(from:int,to:int) !clear !submit"
+    );
+    assert!(matches!(
+        agent.act("Search set bad"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Rejected(reason)),
+            diff,
+            ..
+        }) if reason == "choose another term" && diff.to_string() == rejected_snapshot
+    ));
+    assert_eq!(agent.snapshot().to_string(), rejected_snapshot);
+    agent.act("Search clear")?;
+    assert_eq!(agent.snapshot().to_string(), format!("rev 8\n{empty_line}"));
+    assert_eq!(
+        search.read(|search| search.input.history().to_vec()),
+        Some(vec!["h🦀éllo".into()])
+    );
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn inline_edit_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = InlineEdit::new("original").validate(|text| {
+        if text.is_empty() {
+            Err("name is required".into())
+        } else {
+            Ok(())
+        }
+    });
+    input.begin();
+    input.set_draft("private draft");
+    let editor = Mounted::new(input);
+    let agent = editor.ui.agent();
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 1\n@1 control =original editing !edit(text) !cancel"
+    );
+    let rejected_snapshot =
+        "rev 2\n@1 control =original editing error=\"name is required\" !edit(text) !cancel";
+    assert!(matches!(
+        agent.act(r#"@1 edit """#),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Rejected(reason)),
+            diff,
+            ..
+        }) if reason == "name is required" && diff.to_string() == rejected_snapshot
+    ));
+    assert_eq!(agent.snapshot().to_string(), rejected_snapshot);
+    agent.act("@1 cancel")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 3\n@1 control =original !edit(text)"
+    );
+    assert!(matches!(
+        agent.act("@1 cancel"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Disabled(name)),
+            ..
+        }) if name == "cancel"
+    ));
+    editor.control.update(ChangeSource::User, |control| {
+        control.input.begin();
+        control.input.set_draft("another draft");
+    });
+    agent.act("@1 edit updated")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 5\n@1 control =updated !edit(text)"
+    );
+    assert_eq!(
+        editor.control.read(|control| control.input.is_editing()),
+        Some(false)
+    );
+    Ok(())
+}
+
 #[test]
 fn selection() -> Result<(), InvokeError> {
     let single = Mounted::new(Selection::<u8>::default());

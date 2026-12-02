@@ -98,9 +98,10 @@ assert_eq!(settings.read(|s| s.tabs.is_visible("privacy")), Some(true));
 pub use rust_use_core::{
     ActionError, ActionRequest, ActionSpec, Approvals, Args, Behavior, ChangeEvent, ChangeKind,
     ChangeSet, ChangeSource, Combobox, ComponentId, ComponentInfo, Decision, Describe, DragDrop,
-    Field, Handle, InvokeError, Key, List, Orientation, Page, ParamSpec, PendingApproval, Popup,
-    Press, Primitive, Query, Range, Ref, ResolveError, RovingFocus, Selection, SelectionMode,
-    Subscription, Tabs, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value,
+    Field, Handle, InlineEdit, InvokeError, Key, List, Orientation, Page, ParamSpec,
+    PendingApproval, Popup, Press, Primitive, Query, Range, Ref, ResolveError, RovingFocus,
+    Selection, SelectionMode, Subscription, Tabs, TextInput, Toggle, Transfer, Tree, TreeRow, Tx,
+    Typeahead, Ui, Value,
 };
 
 #[cfg(feature = "agent")]
@@ -163,9 +164,10 @@ pub mod prelude {
     pub use crate::mcp::{Endpoint as McpEndpoint, McpError, McpServer};
     pub use crate::{
         ActionError, ActionSpec, Approvals, Args, Behavior, ChangeSource, Combobox, ComponentId,
-        Decision, Describe, DragDrop, Field, Handle, Key, List, Orientation, Page, ParamSpec,
-        PendingApproval, Popup, Press, Primitive, Query, Range, Ref, RovingFocus, Selection,
-        SelectionMode, Tabs, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value,
+        Decision, Describe, DragDrop, Field, Handle, InlineEdit, Key, List, Orientation, Page,
+        ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref, RovingFocus,
+        Selection, SelectionMode, Tabs, TextInput, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead,
+        Ui, Value,
     };
     #[cfg(feature = "gpui")]
     pub use crate::{HandleExt, UiBinding, UiExt};

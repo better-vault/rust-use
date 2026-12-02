@@ -52,6 +52,7 @@ pub struct ActionSpec {
     pub doc: &'static str,
     /// Parameters in call order.
     pub params: &'static [ParamSpec],
+    pub(crate) describe_on_rejection: bool,
 }
 
 impl ActionSpec {
@@ -62,12 +63,19 @@ impl ActionSpec {
             doc,
             params,
             confirm: None,
+            describe_on_rejection: false,
         }
     }
     /// Require a person to approve agent dispatch using this prompt.
     #[must_use]
     pub const fn confirm(mut self, text: &'static str) -> Self {
         self.confirm = Some(text);
+        self
+    }
+
+    // Validation can reject a request after updating the visible state.
+    pub(crate) const fn describe_on_rejection(mut self) -> Self {
+        self.describe_on_rejection = true;
         self
     }
 }

@@ -117,7 +117,7 @@ pub enum ChangeKind {
     Mounted,
     /// A primitive was removed.
     Unmounted,
-    /// A named action succeeded.
+    /// A named action succeeded or changed visible state before being rejected.
     Action(String),
     /// An atomic batch restored the primitive's checkpoint.
     Restored,
@@ -552,7 +552,8 @@ impl Ui {
             .ok_or_else(|| missing(id))?;
         let (name, label) = (entry.name, entry.label.clone());
         drop(state);
-        let confirm = check_action(&*guard.primitive, name, action)?;
+        let mut spec = check_action(&*guard.primitive, name, action)?;
+        let confirm = spec.and_then(|a| a.confirm);
         let hooks = lock(&self.inner.interceptors).clone();
         if !hooks.is_empty() || (source == ChangeSource::Agent && confirm.is_some()) {
             drop(guard);
@@ -584,7 +585,8 @@ impl Ui {
             if tx.is_none() && guard.reserved {
                 return Err(InvokeError::TransactionActive(id));
             }
-            let updated = check_action(&*guard.primitive, name, action)?;
+            spec = check_action(&*guard.primitive, name, action)?;
+            let updated = spec.and_then(|a| a.confirm);
             if source == ChangeSource::Agent
                 && updated != confirm
                 && let Some(text) = updated
@@ -595,14 +597,29 @@ impl Ui {
         if let Some(tx) = tx {
             tx.touch(id);
         }
+        let before = spec.filter(|a| a.describe_on_rejection).map(|_| {
+            let mut describe = Describe::new();
+            guard.primitive.describe(&mut describe);
+            describe
+        });
         let result = guard
             .primitive
             .invoke(action, args)
-            .ok_or_else(|| unknown(&*guard.primitive, name, action))??;
-        let event = lock(&self.inner.state).event(id, ChangeKind::Action(action.into()), source);
-        drop(guard);
-        self.notify(&event);
-        Ok(result)
+            .ok_or_else(|| unknown(&*guard.primitive, name, action))?;
+        if result.is_ok()
+            || (matches!(&result, Err(ActionError::Rejected(_)))
+                && before.is_some_and(|before| {
+                    let mut after = Describe::new();
+                    guard.primitive.describe(&mut after);
+                    before != after
+                }))
+        {
+            let event =
+                lock(&self.inner.state).event(id, ChangeKind::Action(action.into()), source);
+            drop(guard);
+            self.notify(&event);
+        }
+        result.map_err(InvokeError::from)
     }
 
     /// Run a batch of checkpointed actions from the given source.
@@ -835,17 +852,14 @@ fn check_action(
     p: &dyn Erased,
     name: &str,
     action: &str,
-) -> Result<Option<&'static str>, InvokeError> {
+) -> Result<Option<ActionSpec>, InvokeError> {
     if !p.owns(action) {
         return Err(unknown(p, name, action));
     }
     if !p.is_enabled(action) {
         return Err(ActionError::Disabled(action.into()).into());
     }
-    Ok(p.actions()
-        .iter()
-        .find(|a| a.name == action)
-        .and_then(|a| a.confirm))
+    Ok(p.actions().into_iter().find(|a| a.name == action))
 }
 
 /// Typed access to a mounted primitive. Dropping a handle leaves it mounted.

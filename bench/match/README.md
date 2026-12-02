@@ -64,10 +64,22 @@ commands for each side.
 
 `--record` needs Swift, FFmpeg with H.264 encoding, and Screen Recording permission for the
 terminal. The chess window stays on top while playing and for three captures after the result.
-Screenshots are taken every two seconds. Successful capture produces `match.mp4` and
-`match.gif`, each about 75 seconds long with a four-second final-frame hold. The referee
-deletes the source frames after assembly. A capture failure leaves the game running and prints
-a warning.
+Screenshots are taken every two seconds. The referee uses `caffeinate` to keep the display
+awake during recording, skips failed captures, and warns once if ten attempts in a row fail.
+The summary reports the number of failed frames. With at least two frames, the referee
+assembles `match.mp4` and `match.gif`, each about 75 seconds long with a four-second
+final-frame hold. It deletes the source frames even if assembly fails or is skipped.
+
+Replay a saved game with the recorded names, moves, clocks, and token counts.
+
+```sh
+python3 bench/match/referee.py --replay path/to/match.json --record
+```
+
+Replay uses no model clients and takes about 75 seconds, including a four-second hold on
+the result. Each move gets at least 0.4 seconds. `--record` samples replay every quarter second
+and writes `replay.mp4` and `replay.gif` next to the input. Use `--no-app` for a dry run
+with mocked CLI calls and waits.
 
 `out/` is gitignored. Copy the outputs you choose to keep into `bench/match/results/`.
 

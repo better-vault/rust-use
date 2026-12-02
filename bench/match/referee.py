@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run a clocked match through the chess demo's rust-use CLI."""
+"""Run or replay a clocked match through the chess demo's rust-use CLI."""
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -35,6 +35,9 @@ COLORS = {"w": "White", "b": "Black"}
 OTHER = {"w": "b", "b": "w"}
 SCORES = {"w": "1-0", "b": "0-1"}
 POLL_SECONDS = 0.25
+VIDEO_SECONDS = 75
+FINAL_HOLD_SECONDS = 4
+MIN_PLY_SECONDS = 0.4
 UCI = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?")
 
 WINDOW_ID_SWIFT = """
@@ -578,6 +581,60 @@ def show_result(cli, text):
     cli.referee("result", text)
 
 
+def replay_scale(think_seconds):
+    """Fit the scaled delays and their per-turn floor into the video duration."""
+    budget = VIDEO_SECONDS - FINAL_HOLD_SECONDS
+    total = sum(think_seconds)
+    if not total or len(think_seconds) * MIN_PLY_SECONDS >= budget:
+        return 0.0
+    low, high = 0.0, budget / total
+    for _ in range(40):
+        scale = (low + high) / 2
+        if sum(max(MIN_PLY_SECONDS, seconds * scale) for seconds in think_seconds) > budget:
+            high = scale
+        else:
+            low = scale
+    return low
+
+
+def setup_board(cli, names, initial_ms):
+    cli.act("board reset")
+    cli.referee("players", " | ".join(names[side] for side in COLORS))
+    cli.referee("clock", initial_ms, initial_ms)
+    cli.referee("tokens", 0, 0)
+
+
+def replay_match(cli, match, sleep):
+    control = match["time_control"]
+    initial_ms = control["initial_seconds"] * 1_000
+    increment_ms = control["increment_seconds"] * 1_000
+    plies = match["plies"]
+    unfinished = match.get("unfinished_turn")
+    turns = [*plies, unfinished] if unfinished else plies
+    scale = replay_scale([turn["think_ms"] / 1_000 for turn in turns])
+    clocks = dict.fromkeys(COLORS, initial_ms)
+    tokens = dict.fromkeys(COLORS, 0)
+
+    for index, turn in enumerate(turns):
+        side = turn["side"]
+        moved = index < len(plies)
+        move = turn["uci"] if moved else None
+        if moved and (not isinstance(move, str) or not UCI.fullmatch(move)):
+            raise MatchError(f"Invalid UCI move in replay at ply {index + 1}: {move!r}")
+        target_ms = max(0, clocks[side] - turn["think_ms"]) if moved else 0
+        delay_ms = round(max(MIN_PLY_SECONDS * 1_000, turn["think_ms"] * scale))
+        cli.referee("start", side, delay_ms, target_ms)
+        sleep(delay_ms / 1_000)
+        if moved:
+            cli.act(f"board move {move}")
+        cli.referee("stop")
+        clocks[side] = target_ms + (increment_ms if moved else 0)
+        cli.referee("clock", *clocks.values())
+        tokens[side] += turn.get("tokens") or 0
+        cli.referee("tokens", *tokens.values())
+    show_result(cli, match["result_text"])
+
+
 @contextmanager
 def show_abort_result(cli):
     try:
@@ -687,74 +744,92 @@ def find_window(app_pid):
 
 
 class Recorder:
-    def __init__(self, output, window_id):
-        self.frames = output / "frames"
-        self.frames.mkdir()
+    def __init__(self, output, window_id, replay=False):
+        self.frames = Path(tempfile.mkdtemp(prefix="frames-", dir=output))
+        self.replay = replay
         self.finished = threading.Event()
         self.cancelled = threading.Event()
         self.count = 0
-        self.complete = False
+        self.failed = 0
         self.thread = threading.Thread(target=self.capture, args=(window_id,))
 
     def capture(self, window_id):
-        def capture_frame():
-            frame = self.frames / f"{self.count:06d}.jpg"
-            subprocess.run(
-                ["screencapture", "-x", "-o", "-t", "jpg", f"-l{window_id}", str(frame)],
-                check=True, capture_output=True, timeout=5,
-            )
-            if not frame.is_file() or frame.stat().st_size == 0:
-                raise MatchError("screencapture did not write an image")
-            self.count += 1
+        interval = 0.25 if self.replay else 2
+        consecutive_failures = 0
+        warned = False
+        pending = self.frames / "capture.jpg"
 
-        try:
-            while not self.finished.is_set() and not self.cancelled.is_set():
-                deadline = time.monotonic() + 2
-                capture_frame()
-                self.finished.wait(max(0, deadline - time.monotonic()))
-            for _ in range(3):
-                if self.cancelled.wait(2):
-                    return
-                capture_frame()
-            self.complete = True
-        except (OSError, subprocess.SubprocessError, MatchError):
-            warn_video("Chess capture failed. Check Screen Recording permission for your terminal. Recording skipped.")
+        def capture_frame():
+            nonlocal consecutive_failures, warned
+            frame = self.frames / f"{self.count:06d}.jpg"
+            try:
+                pending.unlink(missing_ok=True)
+                subprocess.run(
+                    ["screencapture", "-x", "-o", "-t", "jpg", f"-l{window_id}", str(pending)],
+                    check=True, capture_output=True, timeout=5,
+                )
+                if not pending.is_file() or pending.stat().st_size == 0:
+                    raise MatchError("screencapture did not write an image")
+                pending.replace(frame)
+            except (OSError, subprocess.SubprocessError, MatchError) as error:
+                self.failed += 1
+                consecutive_failures += 1
+                if consecutive_failures >= 10 and not warned:
+                    detail = getattr(error, "stderr", None) or str(error)
+                    if isinstance(detail, bytes):
+                        detail = detail.decode(errors="replace")
+                    warn_video(f"capture keeps failing: {detail.strip()}")
+                    warned = True
+                return False
+            self.count += 1
+            consecutive_failures = 0
+            return True
+
+        while not self.finished.is_set() and not self.cancelled.is_set():
+            deadline = time.monotonic() + interval
+            capture_frame()
+            self.finished.wait(max(0, deadline - time.monotonic()))
+        for _ in range(3):
+            if self.cancelled.wait(interval):
+                return
+            if capture_frame() and self.replay:
+                return
 
     def assemble(self, output):
-        if not self.complete:
-            return
-        mp4 = output / "match.mp4"
-        gif = output / "match.gif"
+        stem = "replay" if self.replay else "match"
+        mp4 = output / f"{stem}.mp4"
+        gif = output / f"{stem}.gif"
         ffmpeg = ["ffmpeg", "-loglevel", "error", "-y"]
         try:
-            subprocess.run(
-                [
-                    *ffmpeg, "-framerate", f"{self.count}/71", "-start_number", "0",
+            if self.count < 2:
+                warn_video(f"Recording skipped. Captured {self.count} frames, need at least 2.")
+                return
+            commands = [
+                (mp4, [
+                    "-framerate", f"{self.count}/{VIDEO_SECONDS - FINAL_HOLD_SECONDS}",
+                    "-start_number", "0",
                     "-i", str(self.frames / "%06d.jpg"),
                     "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv,"
-                           "fps=30,tpad=stop_mode=clone:stop_duration=4",
+                           f"fps=30,tpad=stop_mode=clone:stop_duration={FINAL_HOLD_SECONDS}",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-color_range", "tv",
-                    "-movflags", "+faststart", str(mp4),
-                ],
-                check=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as error:
-            mp4.unlink(missing_ok=True)
-            warn_video(f"Could not assemble match.mp4. ({error})")
-            return
-        try:
-            subprocess.run(
-                [
-                    *ffmpeg, "-i", str(mp4),
+                    "-movflags", "+faststart",
+                ]),
+                (gif, [
+                    "-i", str(mp4),
                     "-vf", "fps=10,scale=960:-2:flags=lanczos,split[a][b];"
                            "[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
-                    str(gif),
-                ],
-                check=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as error:
-            gif.unlink(missing_ok=True)
-            warn_video(f"Could not assemble match.gif. ({error})")
+                ]),
+            ]
+            for destination, args in commands:
+                staged = self.frames / destination.name
+                try:
+                    subprocess.run([*ffmpeg, *args, str(staged)], check=True)
+                    staged.replace(destination)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    warn_video(f"Could not assemble {destination.name}. ({error})")
+                    return
+        finally:
+            shutil.rmtree(self.frames)
 
 
 def integer_at_least(minimum):
@@ -772,19 +847,28 @@ def integer_at_least(minimum):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--white", choices=NAMES, default="opus", help="White player (default: opus)")
-    parser.add_argument("--black", choices=NAMES, default="sol", help="Black player (default: sol)")
+    parser.add_argument("--white", choices=NAMES, help="White player (default: opus)")
+    parser.add_argument("--black", choices=NAMES, help="Black player (default: sol)")
     parser.add_argument("--minutes", type=integer_at_least(1), default=10, help="minutes per side (default: 10)")
     parser.add_argument("--increment", type=integer_at_least(0), default=0, help="seconds added per move (default: 0)")
     parser.add_argument("--max-moves", type=integer_at_least(1), default=80, help="full-move limit (default: 80)")
     parser.add_argument("--record", action="store_true", help="capture the game as MP4 and GIF")
     parser.add_argument("--fake", action="store_true", help="use the built-in random player on both sides")
     parser.add_argument("--seed", type=int, help="seed for the built-in random player")
-    return parser.parse_args(argv)
+    parser.add_argument("--replay", type=Path, metavar="MATCH_JSON", help="replay a recorded match")
+    parser.add_argument("--no-app", action="store_true", help="dry-run a replay with mocked CLI calls and waits")
+    options = parser.parse_args(argv)
+    if options.replay and (options.white or options.black or options.fake):
+        parser.error("--replay cannot be combined with --white, --black, or --fake")
+    if options.no_app and not options.replay:
+        parser.error("--no-app requires --replay")
+    options.white = options.white or "opus"
+    options.black = options.black or "sol"
+    return options
 
 
-def run(options):
-    players = {side: "random" for side in COLORS} if options.fake else {"w": options.white, "b": options.black}
+@contextmanager
+def launch_app(options, players):
     subprocess.run(["cargo", "build", "-p", "chess-demo", "-p", "rust-use-cli"], cwd=ROOT, check=True)
     env = os.environ.copy()
     env.pop(REFEREE_TOKEN_ENV, None)
@@ -803,44 +887,95 @@ def run(options):
             raise MatchError(f"Could not find {executable} on PATH")
     if options.record:
         app_env["RUST_USE_CHESS_ON_TOP"] = "1"
-        print("The chess window will stay on top until the game ends.", flush=True)
+        print("The chess window will stay on top while recording.", flush=True)
 
-    sessions = OUT / "sessions"
-    sessions.mkdir(parents=True, exist_ok=True)
-    output = OUT / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    output.mkdir()
+    with ExitStack() as stack:
+        if options.record or options.replay:
+            try:
+                stack.enter_context(child(["caffeinate", "-d", "-i", "-w", str(os.getpid())]))
+            except OSError as error:
+                warn_video(f"Could not start caffeinate. ({error})")
+        app = stack.enter_context(child([str(DEBUG / "chess-demo")], cwd=ROOT, env=app_env))
+        yield cli, app
+
+
+def run(options):
+    replay = options.replay is not None
+    players = {}
+    if replay:
+        try:
+            match = json.loads(options.replay.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as error:
+            raise MatchError(f"Could not read replay {options.replay}: {error}") from error
+        names = {side: match["players"][side]["name"] for side in COLORS}
+        initial_ms = match["time_control"]["initial_seconds"] * 1_000
+        output = options.replay.parent
+    else:
+        players = dict.fromkeys(COLORS, "random") if options.fake else {"w": options.white, "b": options.black}
+        names = {side: NAMES[player] for side, player in players.items()}
+        initial_ms = options.minutes * 60_000
+        output = OUT / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+
+    sleep = time.sleep
+    if options.no_app:
+        from unittest.mock import Mock
+
+        app_session = nullcontext((Mock(spec=ChessCli), None))
+        sleep = Mock()
+    else:
+        app_session = launch_app(options, players)
+
     recorder = None
     try:
-        with child([str(DEBUG / "chess-demo")], cwd=ROOT, env=app_env) as app:
+        with app_session as (cli, app):
+            if not replay:
+                sessions = OUT / "sessions"
+                sessions.mkdir(parents=True, exist_ok=True)
+                output.mkdir()
             with show_abort_result(cli):
-                wait_for_app(cli, app)
-                cli.act("board reset")
-                cli.referee("players", f"{NAMES[players['w']]} | {NAMES[players['b']]}")
-                initial_ms = options.minutes * 60_000
-                cli.referee("clock", initial_ms, initial_ms)
-                cli.referee("tokens", 0, 0)
-                if options.record and (window_id := find_window(app.pid)):
-                    recorder = Recorder(output, window_id)
+                if app is not None:
+                    wait_for_app(cli, app)
+                setup_board(cli, names, initial_ms)
+                if replay:
+                    cli.referee("status", "Replay of a recorded match")
+                if options.record and app is not None and (window_id := find_window(app.pid)):
+                    recorder = Recorder(output, window_id, replay=replay)
                     recorder.thread.start()
-                match = play_match(cli, options, players, output, sessions)
+                if replay:
+                    replay_match(cli, match, sleep)
+                else:
+                    match = play_match(cli, options, players, output, sessions)
             if recorder:
                 recorder.finished.set()
-            write_outputs(output, match)
+            if replay:
+                sleep(FINAL_HOLD_SECONDS)
+                if recorder:
+                    recorder.cancelled.set()
+            else:
+                write_outputs(output, match)
             if recorder:
                 recorder.thread.join()
-        if recorder:
-            recorder.assemble(output)
     finally:
         if recorder:
             recorder.cancelled.set()
             recorder.finished.set()
-            if recorder.thread.ident is not None:
-                recorder.thread.join()
-            shutil.rmtree(recorder.frames)
+            try:
+                if recorder.thread.ident is not None:
+                    recorder.thread.join()
+            finally:
+                recorder.assemble(output)
+    capture_summary = f" Failed frames: {recorder.failed}." if recorder else ""
+    if replay:
+        mode = "Dry replay" if options.no_app else "Replay"
+        print(
+            f"{mode} completed {len(match['plies'])} plies. {match['result_text']}.{capture_summary}",
+            flush=True,
+        )
+        return
     print(
         f"{match['players']['w']['name']} (White) vs {match['players']['b']['name']} (Black) "
         f"ended {match['result_text']} after {len(match['plies'])} plies and "
-        f"{match['wall_seconds']:.1f} s. Results saved to {output.relative_to(ROOT)}.",
+        f"{match['wall_seconds']:.1f} s. Results saved to {output.relative_to(ROOT)}.{capture_summary}",
         flush=True,
     )
 

@@ -1,7 +1,8 @@
 """Tests for the match harness that need no running GUI or model clients."""
 
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr
+from io import StringIO
 from pathlib import Path
 import random
 import signal
@@ -361,6 +362,188 @@ class RefereeTests(unittest.TestCase):
         cli = play.call_args.args[0]
         self.assertNotIn(key, cli.env)
         self.assertEqual(cli.referee_token, "new-token")
+
+
+class ReplayTests(unittest.TestCase):
+    def match(self, increment=0, unfinished=None):
+        return {
+            "players": {"w": {"name": "White player"}, "b": {"name": "Black player"}},
+            "time_control": {"initial_seconds": 60, "increment_seconds": increment},
+            "plies": [
+                {"side": "w", "think_ms": 4_000, "uci": "e2e4", "tokens": 10},
+                {"side": "b", "think_ms": 6_000, "uci": "e7e5", "tokens": 80},
+                {"side": "w", "think_ms": 7_000, "uci": "g1f3", "tokens": 30},
+            ],
+            "unfinished_turn": unfinished,
+            "result_text": "1-0 Black lost on time" if unfinished else "½-½ move limit",
+        }
+
+    def test_scale_fits_short_and_long_thinks_with_a_final_hold(self):
+        thinks = [0, 0.001, 0.5, 50, 250]
+        scale = referee.replay_scale(thinks)
+        delays = [max(referee.MIN_PLY_SECONDS, think * scale) for think in thinks]
+        self.assertEqual(delays[:2], [0.4, 0.4])
+        self.assertAlmostEqual(delays[-1] / delays[-2], 5)
+        self.assertAlmostEqual(sum(delays) + referee.FINAL_HOLD_SECONDS, 75)
+        self.assertEqual(referee.replay_scale([0, 0]), 0)
+        self.assertEqual(referee.replay_scale([1] * 200), 0)
+
+    def test_reconstructs_both_clocks_and_token_totals_after_each_move(self):
+        for increment, expected in (
+            (0, [call("clock", 56_000, 60_000), call("clock", 56_000, 54_000), call("clock", 49_000, 54_000)]),
+            (5, [call("clock", 61_000, 60_000), call("clock", 61_000, 59_000), call("clock", 59_000, 59_000)]),
+        ):
+            with self.subTest(increment=increment):
+                cli = Mock(spec=referee.ChessCli)
+                sleep = Mock()
+                referee.replay_match(cli, self.match(increment), sleep)
+                self.assertEqual([c for c in cli.referee.call_args_list if c.args[0] == "clock"], expected)
+                self.assertEqual([c for c in cli.referee.call_args_list if c.args[0] == "tokens"], [
+                    call("tokens", 10, 0), call("tokens", 10, 80), call("tokens", 40, 80),
+                ])
+                self.assertEqual(cli.act.call_args_list, [
+                    call("board move e2e4"), call("board move e7e5"), call("board move g1f3"),
+                ])
+                self.assertEqual(cli.mock_calls[0], call.referee("start", "w", round(sleep.call_args_list[0].args[0] * 1_000), 56_000))
+                self.assertEqual(cli.mock_calls[1:4], [
+                    call.act("board move e2e4"), call.referee("stop"), call.referee(*expected[0].args),
+                ])
+
+    def test_unfinished_turn_counts_down_to_zero_and_gets_no_increment(self):
+        cli = Mock(spec=referee.ChessCli)
+        sleep = Mock()
+        match = self.match(5, {"side": "b", "think_ms": 59_000, "tokens": 20})
+        referee.replay_match(cli, match, sleep)
+        self.assertEqual(cli.act.call_count, 3)
+        delays = [entry.args[0] for entry in sleep.call_args_list]
+        self.assertAlmostEqual(sum(delays) + referee.FINAL_HOLD_SECONDS, 75, places=2)
+        self.assertEqual(cli.mock_calls[-6:], [
+            call.referee("start", "b", round(delays[-1] * 1_000), 0),
+            call.referee("stop"),
+            call.referee("clock", 59_000, 0),
+            call.referee("tokens", 40, 100),
+            call.referee("status"),
+            call.referee("result", "1-0 Black lost on time"),
+        ])
+
+    def test_replay_refuses_explicit_players_including_live_defaults(self):
+        for flags in (["--white", "opus"], ["--black", "sol"], ["--fake"]):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    referee.parse_args(["--replay", "match.json", *flags])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--replay cannot be combined", stderr.getvalue())
+
+    def test_replay_launch_keeps_the_display_awake_and_reaps_caffeinate(self):
+        for flags in (["--record", "--fake"], ["--replay", "match.json"], ["--replay", "match.json", "--record"]):
+            with self.subTest(flags=flags):
+                options = referee.parse_args(flags)
+                events = []
+
+                @contextmanager
+                def child(command, **kwargs):
+                    events.append(("start", command, kwargs))
+                    yield Mock()
+                    events.append(("stop", command))
+
+                with (
+                    patch.object(referee, "child", child),
+                    patch.object(referee.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                    patch.dict(referee.os.environ, {"RUST_USE_CHESS_ON_TOP": ""}),
+                    patch("builtins.print"),
+                    referee.launch_app(options, {}),
+                ):
+                    self.assertEqual(len(events), 2)
+                caffeinate = ["caffeinate", "-d", "-i", "-w", str(referee.os.getpid())]
+                self.assertEqual(events[0], ("start", caffeinate, {}))
+                self.assertEqual(events[-1], ("stop", caffeinate))
+                app_env = events[1][2]["env"]
+                self.assertTrue(app_env[referee.REFEREE_TOKEN_ENV])
+                self.assertEqual(app_env["RUST_USE_CHESS_ON_TOP"], "1" if options.record else "")
+
+    def test_dry_replay_uses_mocked_cli_and_waits(self):
+        referee.OUT.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=referee.OUT) as directory:
+            match_path = Path(directory) / "match.json"
+            match_path.write_text(json.dumps(self.match(5)), encoding="utf-8")
+            with (
+                patch.object(referee.subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
+                patch.object(referee.time, "sleep", side_effect=AssertionError("unexpected sleep")),
+                patch.object(referee, "replay_match", wraps=referee.replay_match) as replay,
+                patch("builtins.print") as summary,
+            ):
+                referee.run(referee.parse_args(["--replay", str(match_path), "--no-app", "--record"]))
+            cli, _, sleep = replay.call_args.args
+            self.assertEqual(cli.mock_calls[:5], [
+                call.act("board reset"),
+                call.referee("players", "White player | Black player"),
+                call.referee("clock", 60_000, 60_000),
+                call.referee("tokens", 0, 0),
+                call.referee("status", "Replay of a recorded match"),
+            ])
+            self.assertEqual(sleep.call_args, call(4))
+            summary.assert_called_once_with("Dry replay completed 3 plies. ½-½ move limit.", flush=True)
+            self.assertEqual(list(Path(directory).iterdir()), [match_path])
+
+
+class RecorderTests(unittest.TestCase):
+    def setUp(self):
+        referee.OUT.mkdir(exist_ok=True)
+        directory = tempfile.TemporaryDirectory(dir=referee.OUT)
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name)
+
+    def test_capture_recovers_and_assembles_after_failures(self):
+        recorder = referee.Recorder(self.output, "42", replay=True)
+        real_video = self.output / "match.mp4"
+        real_video.write_bytes(b"original match")
+        outcomes = ["early failure"] * 9 + [None] + ["display asleep"] * 11 + [None] + ["later failure"] * 10
+        captures = iter([*outcomes, None])
+
+        def run(command, **_kwargs):
+            path = Path(command[-1])
+            if command[0] == "screencapture":
+                error = next(captures)
+                if error:
+                    path.write_bytes(b"partial")
+                    raise subprocess.CalledProcessError(1, command, stderr=error.encode())
+            else:
+                self.assertEqual(command[0], "ffmpeg")
+                self.assertEqual(sorted(frame.name for frame in recorder.frames.glob("*.jpg")), [
+                    "000000.jpg", "000001.jpg", "000002.jpg",
+                ])
+            path.write_bytes(b"ok")
+
+        with (
+            patch.object(recorder.finished, "is_set", side_effect=[False] * len(outcomes) + [True]),
+            patch.object(recorder.finished, "wait"),
+            patch.object(recorder.cancelled, "wait", return_value=False),
+            patch.object(referee.subprocess, "run", side_effect=run),
+            patch.object(referee, "warn_video") as warning,
+        ):
+            recorder.capture("42")
+            recorder.assemble(self.output)
+        warning.assert_called_once_with("capture keeps failing: display asleep")
+        self.assertEqual(recorder.count, 3)
+        self.assertEqual(recorder.failed, 30)
+        self.assertFalse(recorder.frames.exists())
+        self.assertEqual(real_video.read_bytes(), b"original match")
+        self.assertEqual((self.output / "replay.mp4").read_bytes(), b"ok")
+        self.assertEqual((self.output / "replay.gif").read_bytes(), b"ok")
+
+    def test_assembly_cleans_frames_when_skipped_or_encoder_fails(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                recorder = referee.Recorder(self.output, "42")
+                recorder.count = count
+                (recorder.frames / "000000.jpg").touch()
+                with (
+                    patch.object(referee.subprocess, "run", side_effect=OSError("ffmpeg unavailable")) as run,
+                    patch.object(referee, "warn_video"),
+                ):
+                    recorder.assemble(self.output)
+                self.assertEqual(run.call_count, count - 1)
+                self.assertFalse(recorder.frames.exists())
 
 
 if __name__ == "__main__":

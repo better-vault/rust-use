@@ -64,10 +64,14 @@ context that every Codex session starts with.
 ## An earlier game that didn't count
 
 The first attempt gave Sol a general shell with internet access, needed then to reach the app,
-while Opus could only run the `rust-use` command. On its turns Sol searched the machine for a
-chess engine and downloaded engines from GitHub at least three times (one complete archive, one
-complete Stockfish binary, one partial download), then lost on time. That game's turn logs weren't
-kept, so it can't be ruled out that an engine chose some of its moves. The game was voided. Both players were moved to the
+while Opus could only run the `rust-use` command. Over its turns Sol searched the machine for a
+chess engine and downloaded five engine builds from GitHub between 09:24 and 09:29: two native
+Stockfish archives, a complete native Stockfish binary, a partial download, and Stockfish 17.1
+compiled to WebAssembly (which runs under Node.js without installing anything). The WebAssembly
+build arrived at 09:26, right before Sol's unusually long 8...h5 (104 seconds, 765,000 tokens).
+That game's turn logs weren't kept, so it's not known which moves an engine chose, but it most
+likely influenced some. Sol then lost on time while fetching another engine. The game was voided,
+and every download was deleted. Both players were moved to the
 same MCP tools with no internet, and the game above was played from scratch.
 
 ## Files

@@ -309,6 +309,57 @@ fn component_search_pages() {
 }
 
 #[test]
+fn section_snapshot_search_and_act() {
+    let ui = Ui::new();
+    let settings = ui.mount(Mute(false)).label("Volume");
+    let custom = ui.mount(Mute(false)).label("Volume");
+    let agent = ui.agent();
+    let ordinary = agent.snapshot().to_string().len();
+    settings.set_section(Some("Settings".into()));
+    let custom = custom.section("My settings");
+
+    let snapshot = agent.snapshot();
+    let reply = snapshot.to_string();
+    assert_snapshot!(reply,@r#"
+    rev 6
+    @1 mute-button "Volume" in=Settings =false volume=40 !toggle !set_volume(volume:int)
+    @2 mute-button "Volume" in="My settings" =false volume=40 !toggle !set_volume(volume:int)
+    "#);
+    assert_eq!(
+        reply.len(),
+        ordinary + r#" in=Settings in="My settings""#.len()
+    );
+    assert_eq!(
+        snapshot.to_json()["components"][1]["section"],
+        "My settings"
+    );
+    assert_eq!(
+        agent.handle("query --text \"MY SETTINGS\""),
+        format!("rev 6\n{}", reply.lines().nth(2).unwrap_or_default())
+    );
+    assert!(
+        agent
+            .handle("act Settings > Volume toggle")
+            .starts_with("err ")
+    );
+    assert!(
+        agent
+            .handle("act \"settings > volume\" toggle")
+            .starts_with("ok\n")
+    );
+    assert_eq!(settings.read(|mute| mute.0), Some(true));
+    assert_eq!(custom.read(|mute| mute.0), Some(false));
+
+    custom.set_section(None);
+    assert_snapshot!(agent.diff(),@r#"
+    rev 8
+    @2 mute-button "Volume" =false volume=40 !toggle !set_volume(volume:int)
+    "#);
+    custom.set_section(None);
+    assert_eq!(agent.diff().to_string(), "rev 8");
+}
+
+#[test]
 fn invalid_component_page_args() {
     let agent = screen().agent();
     for request in [

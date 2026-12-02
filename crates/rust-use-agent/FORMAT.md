@@ -30,9 +30,12 @@ rev 7
 
 - The first line is `rev <n>`, the `Ui` revision the snapshot reflects.
 - Each component then gets one line, ordered by id:
-  `@<id> <kind> ["<label>"] [=<value>] [<key>=<value> | <flag>]* [pending=<action>] [error="<message>"] [(!|!!)<action>[(<params>)]]* [?query]`.
+  `@<id> <kind> ["<label>"] [in=<section>] [=<value>] [<key>=<value> | <flag>]* [pending=<action>] [error="<message>"] [(!|!!)<action>[(<params>)]]* [?query]`.
   - `<kind>` is the primitive's `NAME`.
   - The label is quoted and is omitted when the component has none.
+  - `in=<section>` appears when a section is set, using the string encoding below.
+    For example, `in=Settings` and `in="My settings"`. Structured components include
+    `section` when set.
   - `=<value>` is the primary value. It is omitted when there is none, or when it is `null`
     (an empty `Option`).
   - Attributes appear in the order the component wrote them. Booleans written with
@@ -131,8 +134,19 @@ A script is one or more steps separated by `;` or newlines. Outside values, `#` 
 <ref> <action> [<arg>]*
 ```
 
-- `<ref>` is `@<id>`, a label (quoted if it contains spaces: `"Chess board" move e2e4`), or a
-  component kind when exactly one component has it (`board move e2e4`).
+- `<ref>` is `@<id>`, a label, a section-qualified label, or a component kind. Double-quote
+  refs with spaces, as in `"Chess board" move e2e4` or `"Settings > Volume" set 40`.
+  For `Section > Label`, match the section name first by exact, case-insensitive, then
+  accent-folded comparison. Resolve the label among all components from the first section
+  pass with matches. If no section matches, the error lists the available sections.
+- Text refs are matched in order: exact label, case-insensitive label, accent-folded label,
+  whole words of the accent-folded label, then exact kind. Accent folding lowercases text,
+  decomposes it with Unicode NFD, and removes combining marks. Whole-word matches require
+  non-alphanumeric boundaries or the start or end of the label. For example, `cafe` matches
+  `Café`, and `volume` matches `Master volume`.
+- The first pass with any matches must find a unique component. If several components match
+  in that pass, the error lists their labels (or kinds for unlabeled components), sections when
+  set, and ids, for example: `Settings > Volume @3, Audio > Volume @7`.
 - Arguments use the value syntax above. A bare token that parses as an integer, float, `true`,
   `false` or `null` becomes that JSON value; anything else is a string.
 
@@ -224,8 +238,8 @@ on the last page.
 
 To find components, send `query --kind <kind> [text] [--from @id] [--limit n]` or
 `query --text <text> [--from @id] [--limit n]`. The kind filter uses the exact primitive name.
-Text matches a case-insensitive substring of the label, kind, or primary value. Text containing
-whitespace can be double-quoted.
+Text matches a case-insensitive substring of the label, section, kind, or primary value.
+Text containing whitespace can be double-quoted.
 
 The reply uses snapshot format, including the revision line and the same default limit of 100.
 The `more` line counts remaining matches and gives the next matching id. Repeat the same filter

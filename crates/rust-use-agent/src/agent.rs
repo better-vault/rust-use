@@ -60,7 +60,7 @@ impl Agent {
 
     /// Find components by exact kind and optional case-insensitive text.
     ///
-    /// Text matches the label, kind, or primary value. The session cursor is preserved.
+    /// Text matches the label, section, kind, or primary value. The session cursor is preserved.
     pub fn search(
         &self,
         kind: Option<&str>,
@@ -74,6 +74,7 @@ impl Agent {
                     let contains = |value: &str| value.to_lowercase().contains(text);
                     contains(component.name)
                         || component.label.as_deref().is_some_and(contains)
+                        || component.section.as_deref().is_some_and(contains)
                         || component
                             .describe
                             .primary()

@@ -28,13 +28,23 @@ pub enum ResolveError {
     /// No mounted component matched.
     #[error("no component matches `{0}`")]
     NotFound(String),
+    /// No accessible section matched a qualified reference.
+    #[error("no section matches `{section}` (sections: {})", .sections.join(", "))]
+    SectionNotFound {
+        /// Requested section name.
+        section: String,
+        /// Distinct accessible section names in sorted order.
+        sections: Vec<String>,
+    },
     /// Several components matched at the same priority.
-    #[error("`{query}` is ambiguous: {candidates:?}")]
+    #[error("`{query}` is ambiguous: {}", .described.join(", "))]
     Ambiguous {
-        /// Original label or kind.
+        /// Original reference text.
         query: String,
         /// Matching ids in ascending order.
         candidates: Vec<ComponentId>,
+        /// Candidate labels or kinds with their sections and ids.
+        described: Vec<String>,
     },
 }
 

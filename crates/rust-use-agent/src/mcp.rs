@@ -42,7 +42,7 @@ pub fn act_request(script: &str, atomic: bool) -> String {
     }
 }
 
-/// Encode query arguments for a text endpoint, preserving literal labels and filters.
+/// Encode a component reference and optional filter for a text endpoint.
 pub fn query_request(target: &str, text: Option<&str>, from: Option<usize>) -> String {
     let mut request = String::from("query ");
     match rust_use_core::Ref::from(target) {
@@ -216,7 +216,7 @@ impl<E: Endpoint> McpServer<E> {
     }
 
     #[tool(
-        description = "Run <ref> <action> [args] steps separated by ';'. Ref is @id, label or kind. Set atomic to roll back on failure. Send 'undo' by itself to undo the latest recorded act. Returns changes."
+        description = "Run <ref> <action> [args] steps separated by ';'. Ref is @id, label, 'Section > Label' or kind. Double-quote refs with spaces. Set atomic to roll back on failure. Send 'undo' by itself to undo the latest recorded act. Returns changes."
     )]
     fn act(&self, Parameters(input): Parameters<Act>) -> CallToolResult {
         self.reply(&act_request(&input.script, input.atomic.unwrap_or(false)))

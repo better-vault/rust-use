@@ -70,7 +70,7 @@ pub(crate) enum Command {
         /// Filter components by exact kind.
         #[arg(long)]
         kind: Option<String>,
-        /// Search component labels, kinds, and values.
+        /// Search component labels, sections, kinds, and values.
         #[arg(long = "text", conflicts_with = "target")]
         search_text: Option<String>,
         /// Start at this component id for search or offset for option queries.

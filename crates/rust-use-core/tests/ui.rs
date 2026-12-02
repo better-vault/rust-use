@@ -471,18 +471,25 @@ fn ref_resolution_priorities() {
     let a = ui.mount(Counter::default()).label("Score");
     assert_eq!(ui.resolve("counter"), Ok(a.id()));
     let b = ui.mount(Counter::default()).label("score");
-    let ambiguous = |q: &str| {
+    let ambiguous = |q: &str, labels: [&str; 2]| {
         Err(ResolveError::Ambiguous {
             query: q.to_owned(),
             candidates: vec![a.id(), b.id()],
+            described: vec![
+                format!("{} {}", labels[0], a.id()),
+                format!("{} {}", labels[1], b.id()),
+            ],
         })
     };
     assert_eq!(ui.resolve("Score"), Ok(a.id()));
     assert_eq!(ui.resolve("score"), Ok(b.id()));
-    assert_eq!(ui.resolve("SCORE"), ambiguous("SCORE"));
-    assert_eq!(ui.resolve("counter"), ambiguous("counter"));
+    assert_eq!(ui.resolve("SCORE"), ambiguous("SCORE", ["Score", "score"]));
+    assert_eq!(
+        ui.resolve("counter"),
+        ambiguous("counter", ["Score", "score"])
+    );
     b.set_label("Score");
-    assert_eq!(ui.resolve("Score"), ambiguous("Score"));
+    assert_eq!(ui.resolve("Score"), ambiguous("Score", ["Score", "Score"]));
     b.set_label("COUNTER");
     assert_eq!(ui.resolve("counter"), Ok(b.id()));
     assert_eq!(a.id().to_string(), "@1");
@@ -494,6 +501,112 @@ fn ref_resolution_priorities() {
     a.unmount();
     assert_eq!(ui.resolve("@1"), Err(ResolveError::NotFound("@1".into())));
 }
+
+#[test]
+fn scoped_refs_and_agent_candidates() {
+    let ui = Ui::new();
+    let settings = ui
+        .mount(Counter::default())
+        .label("Volume")
+        .section("Settings");
+    let audio = ui
+        .mount(Counter::default())
+        .label("Volume")
+        .section("Audio");
+    let hidden = ui
+        .mount(Counter::default())
+        .label("Volume")
+        .section("Settings");
+    hidden.hide_from_agents();
+    let resolve = |reference| ui.resolve_for(reference, ChangeSource::Agent);
+
+    let error = resolve("Volume").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`Volume` is ambiguous: Settings > Volume @1, Audio > Volume @2"
+    );
+    assert!(matches!(
+        error,
+        ResolveError::Ambiguous { candidates, .. } if candidates == [settings.id(), audio.id()]
+    ));
+    assert_eq!(resolve("Settings > Volume"), Ok(settings.id()));
+    assert_eq!(resolve("settings > volume"), Ok(settings.id()));
+    assert_eq!(resolve("Audio > VOLUME"), Ok(audio.id()));
+    assert!(matches!(
+        ui.resolve("Settings > Volume"),
+        Err(ResolveError::Ambiguous { candidates, .. }) if candidates == [settings.id(), hidden.id()]
+    ));
+    settings.set_section(None);
+    assert_eq!(
+        resolve("Settings > Volume"),
+        Err(ResolveError::SectionNotFound {
+            section: "Settings".into(),
+            sections: vec!["Audio".into()],
+        })
+    );
+    assert_eq!(ui.component(settings.id()).unwrap().section, None);
+}
+
+#[test]
+fn section_passes_choose_the_scope_before_matching_labels() {
+    let ui = Ui::new();
+    ui.mount(Counter::default())
+        .label("Balance")
+        .section("Audio Mixer");
+    let upper = ui
+        .mount(Counter::default())
+        .label("Volume")
+        .section("AUDIO MIXER");
+    let cafe = ui.mount(Counter::default()).label("Volume").section("Café");
+    ui.mount(Counter::default())
+        .label("Balance")
+        .section("Cafe");
+
+    assert_eq!(ui.resolve("AUDIO MIXER > volume"), Ok(upper.id()));
+    assert_eq!(ui.resolve("audio mixer > volume"), Ok(upper.id()));
+    assert_eq!(ui.resolve("CAFÉ > volume"), Ok(cafe.id()));
+    assert_eq!(
+        ui.resolve("cafe > volume"),
+        Err(ResolveError::NotFound("cafe > volume".into()))
+    );
+    assert_eq!(ui.resolve("Càfe > volume"), Ok(cafe.id()));
+    assert_eq!(
+        ui.resolve("Mixer > volume").unwrap_err().to_string(),
+        "no section matches `Mixer` (sections: AUDIO MIXER, Audio Mixer, Cafe, Café)"
+    );
+}
+
+#[test]
+fn folded_and_whole_word_label_resolution() {
+    let ui = Ui::new();
+    let cafe = ui
+        .mount(Counter::default())
+        .label("Café")
+        .section("Settings");
+    let volume = ui.mount(Counter::default()).label("Master volume");
+    let size = ui.mount(Counter::default()).label("Größe");
+
+    for reference in ["cafe", "CAFÉ", "Cafe\u{301}", "Settings > cafe"] {
+        assert_eq!(ui.resolve(reference), Ok(cafe.id()));
+    }
+    assert_eq!(ui.resolve("größe"), Ok(size.id()));
+    assert_eq!(ui.resolve("volume"), Ok(volume.id()));
+    assert_eq!(ui.resolve("vol"), Err(ResolveError::NotFound("vol".into())));
+    assert_eq!(
+        ui.resolve("Settings > volume"),
+        Err(ResolveError::NotFound("Settings > volume".into()))
+    );
+
+    let cafe_menu = ui.mount(Counter::default()).label("Café menu");
+    let volume_menu = ui.mount(Counter::default()).label("Volume: menu");
+    assert_eq!(ui.resolve("cafe"), Ok(cafe.id()));
+    assert_eq!(ui.resolve("cafe menu"), Ok(cafe_menu.id()));
+    assert!(matches!(
+        ui.resolve("volume"),
+        Err(ResolveError::Ambiguous { candidates, .. }) if candidates == [volume.id(), volume_menu.id()]
+    ));
+}
+
 #[test]
 fn bounded_removals() {
     let ui = Ui::new();

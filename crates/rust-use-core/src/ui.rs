@@ -1,6 +1,7 @@
 use std::{
     any::Any,
-    collections::{BTreeMap, VecDeque, hash_map::RandomState},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque, hash_map::RandomState},
     fmt,
     hash::BuildHasher,
     marker::PhantomData,
@@ -12,6 +13,8 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
+
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::approvals::Registration;
 use crate::history::{ActRecord, Snapshot, UndoTarget};
@@ -51,7 +54,8 @@ impl FromStr for ComponentId {
 pub enum Ref {
     /// Address a stable id.
     Id(ComponentId),
-    /// Match exact label, case-insensitive label, then primitive kind.
+    /// Match an exact, case-insensitive, accent-folded, or whole-word label, then a kind.
+    /// Use `Section > Label` to scope matching by exact, case-insensitive, or accent-folded section.
     Label(String),
 }
 
@@ -89,6 +93,8 @@ pub struct ComponentInfo {
     pub name: &'static str,
     /// Human label.
     pub label: Option<String>,
+    /// Human section name.
+    pub section: Option<String>,
     /// Global revision at the latest change to this component.
     pub revision: u64,
     /// Visible state.
@@ -133,7 +139,7 @@ pub enum ChangeKind {
     Restored,
     /// App code directly updated the primitive.
     Updated,
-    /// The label was set.
+    /// The label or section was set.
     Relabeled,
     /// Agent visibility changed.
     Visibility,
@@ -192,6 +198,7 @@ struct Entry {
     hidden_since: u64,
     name: &'static str,
     label: Option<String>,
+    section: Option<String>,
     revision: u64,
     // Each wait is keyed by the revision that announced its start.
     pending: Vec<(u64, String)>,
@@ -239,29 +246,134 @@ impl Registry {
             }
             Ref::Label(query) => query,
         };
-        let folded = query.to_lowercase();
-        let mut matches = [Vec::new(), Vec::new(), Vec::new()];
+        let (sections, label) = if let Some((section, label)) = query.split_once(" > ") {
+            (Some(self.matching_sections(section, source)?), label)
+        } else {
+            (None, query.as_str())
+        };
+        let lowercase = label.to_lowercase();
+        let folded = without_marks(&lowercase);
+        let mut matches: [Vec<_>; 5] = Default::default();
+        let [exact, insensitive, accent_folded, whole_word, kind] = &mut matches;
         for (&id, e) in &self.entries {
-            if !e.accessible(source) {
+            if !e.accessible(source)
+                || sections.as_ref().is_some_and(|sections| {
+                    e.section.as_deref().is_none_or(|s| !sections.contains(s))
+                })
+            {
                 continue;
             }
-            if e.label.as_ref() == Some(&query) {
-                matches[0].push(id);
-            } else if e.label.as_ref().is_some_and(|s| s.to_lowercase() == folded) {
-                matches[1].push(id);
-            } else if e.name == query {
-                matches[2].push(id);
+            if let Some(candidate) = e.label.as_deref() {
+                let bucket = if candidate == label {
+                    Some(&mut *exact)
+                } else {
+                    let lower = candidate.to_lowercase();
+                    if lower == lowercase {
+                        Some(&mut *insensitive)
+                    } else {
+                        let normalized = without_marks(&lower);
+                        if normalized == folded {
+                            Some(&mut *accent_folded)
+                        } else if contains_whole_words(&normalized, &folded) {
+                            Some(&mut *whole_word)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(bucket) = bucket {
+                    bucket.push((id, e));
+                    continue;
+                }
+            }
+            if e.name == label {
+                kind.push((id, e));
             }
         }
         for candidates in matches {
             match candidates.as_slice() {
                 [] => (),
-                [id] => return Ok(*id),
-                _ => return Err(ResolveError::Ambiguous { query, candidates }),
+                [(id, _)] => return Ok(*id),
+                _ => {
+                    let (candidates, described) = candidates
+                        .into_iter()
+                        .map(|(id, entry)| {
+                            let label = entry.label.as_deref().unwrap_or(entry.name);
+                            let description = match &entry.section {
+                                Some(section) => format!("{section} > {label} {id}"),
+                                None => format!("{label} {id}"),
+                            };
+                            (id, description)
+                        })
+                        .unzip();
+                    return Err(ResolveError::Ambiguous {
+                        query,
+                        candidates,
+                        described,
+                    });
+                }
             }
         }
         Err(ResolveError::NotFound(query))
     }
+
+    fn matching_sections(
+        &self,
+        section: &str,
+        source: ChangeSource,
+    ) -> Result<BTreeSet<&str>, ResolveError> {
+        let available: BTreeSet<_> = self
+            .entries
+            .values()
+            .filter(|entry| entry.accessible(source))
+            .filter_map(|entry| entry.section.as_deref())
+            .collect();
+        if let Some(&exact) = available.get(section) {
+            return Ok([exact].into());
+        }
+        let lowercase = section.to_lowercase();
+        let insensitive: BTreeSet<_> = available
+            .iter()
+            .copied()
+            .filter(|name| name.to_lowercase() == lowercase)
+            .collect();
+        if !insensitive.is_empty() {
+            return Ok(insensitive);
+        }
+        let folded = without_marks(&lowercase);
+        let normalized: BTreeSet<_> = available
+            .iter()
+            .copied()
+            .filter(|name| without_marks(&name.to_lowercase()) == folded)
+            .collect();
+        if normalized.is_empty() {
+            return Err(ResolveError::SectionNotFound {
+                section: section.to_owned(),
+                sections: available.into_iter().map(str::to_owned).collect(),
+            });
+        }
+        Ok(normalized)
+    }
+}
+
+fn without_marks(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfd().filter(|&c| !is_combining_mark(c)).collect())
+    }
+}
+
+fn contains_whole_words(label: &str, query: &str) -> bool {
+    let Some(first) = query.chars().next() else {
+        return false;
+    };
+    label.match_indices(first).any(|(start, _)| {
+        !label[..start].ends_with(char::is_alphanumeric)
+            && label[start..]
+                .strip_prefix(query)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    })
 }
 
 fn missing(id: ComponentId) -> ResolveError {
@@ -356,6 +468,7 @@ impl Ui {
                 hidden: P::HIDDEN,
                 hidden_since: 0,
                 label: None,
+                section: None,
                 revision: 0,
                 pending: Vec::new(),
                 last_error: None,
@@ -453,6 +566,7 @@ impl Ui {
             .ok_or_else(|| missing(id))?;
         let hidden = e.hidden;
         let (name, label, revision) = (e.name, e.label.clone(), e.revision);
+        let section = e.section.clone();
         let pending = e.pending.last().map(|(_, action)| action.clone());
         let error = e.last_error.clone();
         drop(state);
@@ -464,6 +578,7 @@ impl Ui {
             id,
             name,
             label,
+            section,
             revision,
             describe,
             pending,
@@ -1341,6 +1456,28 @@ impl<P: Primitive> Handle<P> {
             return;
         };
         entry.label = Some(label);
+        let event = state.event(self.id, ChangeKind::Relabeled, ChangeSource::Program);
+        drop(state);
+        self.ui.notify(&event);
+    }
+
+    /// Set the section name and return the handle.
+    #[allow(clippy::return_self_not_must_use)]
+    pub fn section(self, name: impl Into<String>) -> Self {
+        self.set_section(Some(name.into()));
+        self
+    }
+
+    /// Set or clear the section and emit a relabel event if it changed.
+    pub fn set_section(&self, section: Option<String>) {
+        let mut state = lock(&self.ui.inner.state);
+        let Some(entry) = state.entries.get_mut(&self.id) else {
+            return;
+        };
+        if entry.section == section {
+            return;
+        }
+        entry.section = section;
         let event = state.event(self.id, ChangeKind::Relabeled, ChangeSource::Program);
         drop(state);
         self.ui.notify(&event);

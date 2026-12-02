@@ -65,8 +65,9 @@ context that every Codex session starts with.
 
 The first attempt gave Sol a general shell with internet access, needed then to reach the app,
 while Opus could only run the `rust-use` command. On its turns Sol searched the machine for a
-chess engine, then downloaded Stockfish from GitHub to choose its move. It lost on time while
-doing so. No engine move was played, but the setup was unfair. Both players were moved to the
+chess engine and downloaded engines from GitHub at least three times (one complete archive, one
+complete Stockfish binary, one partial download), then lost on time. That game's turn logs weren't
+kept, so it can't be ruled out that an engine chose some of its moves. The game was voided. Both players were moved to the
 same MCP tools with no internet, and the game above was played from scratch.
 
 ## Files

@@ -26,6 +26,8 @@ pub struct Match {
     /// Start of the current clock interval.
     #[agent(skip)]
     pub running_since: Option<Instant>,
+    #[agent(skip)]
+    countdown: Option<Countdown>,
     /// White's cumulative token count.
     #[agent(skip)]
     pub tokens_white: u64,
@@ -40,30 +42,48 @@ pub struct Match {
     pub status: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct Countdown {
+    duration_ms: u64,
+    target_ms: u64,
+}
+
 impl Match {
     /// Read the live remaining milliseconds for White and Black at the same instant.
     pub fn remaining(&self, now: Instant) -> (u64, u64) {
         let elapsed = self.running_since.map_or(0, |since| {
             u64::try_from(now.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX)
         });
+        let remaining = |clock: u64| {
+            let Some(countdown) = self.countdown else {
+                return clock.saturating_sub(elapsed);
+            };
+            let elapsed = elapsed.min(countdown.duration_ms);
+            let spent = clock.saturating_sub(countdown.target_ms);
+            let scaled =
+                u128::from(spent) * u128::from(elapsed) / u128::from(countdown.duration_ms);
+            clock.saturating_sub(u64::try_from(scaled).unwrap_or(u64::MAX))
+        };
         let (white, black) = (self.clock_white_ms, self.clock_black_ms);
         match self.running {
-            Some('w') => (white.saturating_sub(elapsed), black),
-            Some('b') => (white, black.saturating_sub(elapsed)),
+            Some('w') => (remaining(white), black),
+            Some('b') => (white, remaining(black)),
             _ => (white, black),
         }
     }
 
-    fn start(&mut self, side: char, now: Instant) {
+    fn start(&mut self, side: char, now: Instant, countdown: Option<Countdown>) {
         self.stop(now);
         self.running = Some(side);
         self.running_since = Some(now);
+        self.countdown = countdown;
     }
 
     fn stop(&mut self, now: Instant) {
         (self.clock_white_ms, self.clock_black_ms) = self.remaining(now);
         self.running = None;
         self.running_since = None;
+        self.countdown = None;
     }
 }
 
@@ -121,15 +141,32 @@ fn request_reply(
                 m.clock_black_ms = black;
                 m.running = None;
                 m.running_since = None;
+                m.countdown = None;
             })
         }
         "start" => {
-            let side = match args {
+            const USAGE: &str = "start w|b [<duration_ms> <target_ms>]";
+            let (side, countdown) =
+                if let Some((side, timing)) = args.split_once(char::is_whitespace) {
+                    let (duration_ms, target_ms) = number_pair(timing.trim_start())
+                        .filter(|&(duration_ms, _)| duration_ms > 0)
+                        .ok_or(RefereeError::Usage(USAGE))?;
+                    (
+                        side,
+                        Some(Countdown {
+                            duration_ms,
+                            target_ms,
+                        }),
+                    )
+                } else {
+                    (args, None)
+                };
+            let side = match side {
                 "w" => 'w',
                 "b" => 'b',
-                _ => return Err(RefereeError::Usage("start w|b")),
+                _ => return Err(RefereeError::Usage(USAGE)),
             };
-            update(state, |m| m.start(side, Instant::now()))
+            update(state, |m| m.start(side, Instant::now(), countdown))
         }
         "stop" if args.is_empty() => update(state, |m| m.stop(Instant::now())),
         "stop" => Err(RefereeError::Usage("stop")),
@@ -195,15 +232,15 @@ mod tests {
         };
         let begin = Instant::now();
         let at = |ms| begin + Duration::from_millis(ms);
-        state.start('w', begin);
+        state.start('w', begin, None);
         assert_eq!(state.remaining(at(250)), (750, 2_000));
         assert_eq!(state.clock_white_ms, 1_000);
 
-        state.start('b', at(500));
+        state.start('b', at(500), None);
         assert_eq!(state.clock_white_ms, 500);
         assert_eq!(state.remaining(at(900)), (500, 1_600));
 
-        state.start('b', at(1_000));
+        state.start('b', at(1_000), None);
         assert_eq!(state.clock_black_ms, 1_500);
         assert_eq!(state.remaining(at(3_000)), (500, 0));
         state.stop(at(3_000));
@@ -212,6 +249,34 @@ mod tests {
         assert_eq!(state.running_since, None);
         state.stop(at(4_000));
         assert_eq!(state.remaining(at(5_000)), (500, 0));
+    }
+
+    #[test]
+    fn timed_start_counts_down_to_the_target_and_holds_there() {
+        let app = ChessApp::new();
+        let state = &app.match_state;
+        let command = |request| handle(state, &app.board, request);
+        assert_eq!(command("clock 30000 7000"), "ok");
+        assert_eq!(command("start b 500 0"), "ok");
+        assert_eq!(
+            state.read(|m| m.running_since.map(|start| {
+                [0, 250, 500, 800].map(|ms| m.remaining(start + Duration::from_millis(ms)))
+            })),
+            Some(Some([
+                (30_000, 7_000),
+                (30_000, 3_500),
+                (30_000, 0),
+                (30_000, 0)
+            ]))
+        );
+        assert_eq!(command("clock 30000 7000"), "ok");
+        assert_eq!(command("start b"), "ok");
+        assert_eq!(
+            state.read(|m| m
+                .running_since
+                .map(|start| { m.remaining(start + Duration::from_millis(250)) })),
+            Some(Some((30_000, 6_750)))
+        );
     }
 
     #[test]
@@ -293,6 +358,8 @@ mod tests {
             "start",
             "start white",
             "start w b",
+            "start b 0 10",
+            "start b 500",
             "stop now",
             "tokens many 2",
             "tokens 1",

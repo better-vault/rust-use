@@ -23,6 +23,7 @@ impl ChessApp {
     /// Create a game in the standard starting position.
     pub fn new() -> Self {
         let ui = Ui::new();
+        ui.record_history(&History::new()).detach();
         let board = ui.mount(Board::default()).label("Chess board");
         Self {
             ui,

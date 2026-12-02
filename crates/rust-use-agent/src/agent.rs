@@ -1,6 +1,7 @@
 use crate::{
     ActError, ActOutcome, Diff, QueryOutcome, Script, Snapshot, SnapshotMore, SnapshotOptions,
-    Step, parse::Parser, types::Batch,
+    parse::{ParsedScript, Parser},
+    types::Batch,
 };
 use rust_use_core::{
     ActionRequest, ChangeSource, ComponentInfo, InvokeError, Query, Ref, ResolveError,
@@ -165,7 +166,17 @@ impl Agent {
     pub fn act(&self, script: impl Into<Script>) -> Result<ActOutcome, ActError> {
         let script = script.into();
         let (header, steps) = match script.batch {
-            Batch::Text(s) => Parser::new(&s).script()?,
+            Batch::Text(s) => match Parser::new(&s).script()? {
+                ParsedScript::Undo if !script.atomic => return self.undo(),
+                ParsedScript::Undo => {
+                    return Err(ActError::Parse {
+                        line: 1,
+                        column: 1,
+                        message: "undo must be the only step".into(),
+                    });
+                }
+                ParsedScript::Steps { atomic, steps } => (atomic, steps),
+            },
             Batch::Steps(v) => (false, v),
         };
         if steps.is_empty() {
@@ -177,18 +188,27 @@ impl Agent {
         }
         let before = self.ui.revision();
         let atomic = header || script.atomic;
-        let result = if atomic {
-            self.act_atomic(&steps)
-        } else {
-            run_steps(&steps, |s| {
-                self.ui.invoke(
-                    s.target.clone(),
-                    &s.action,
-                    s.args.clone(),
-                    ChangeSource::Agent,
-                )
-            })
-        };
+        let result = self.ui.agent_act(|act| {
+            if atomic {
+                act.transaction(|tx| {
+                    let ids = steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            tx.prepare(s.target.clone())
+                                .map_err(|source| DispatchError::Prepare(i, source))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    run_steps(steps.iter().zip(ids), |(s, id)| {
+                        tx.invoke(id, &s.action, s.args.clone())
+                    })
+                })
+            } else {
+                run_steps(&steps, |s| {
+                    act.invoke(s.target.clone(), &s.action, s.args.clone())
+                })
+            }
+        });
         let values = result.map_err(|failure| {
             let (i, source) = match failure {
                 DispatchError::Prepare(i, InvokeError::NotCheckpointable { id, component }) => {
@@ -219,22 +239,26 @@ impl Agent {
         Ok(ActOutcome {
             values,
             diff: self.finish_diff(before),
+            undone: None,
         })
     }
 
-    fn act_atomic(&self, steps: &[Step]) -> Result<Vec<(usize, Value)>, DispatchError> {
-        self.ui.transaction(ChangeSource::Agent, |tx| {
-            let ids = steps
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    tx.prepare(s.target.clone())
-                        .map_err(|source| DispatchError::Prepare(i, source))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            run_steps(steps.iter().zip(ids), |(s, id)| {
-                tx.invoke(id, &s.action, s.args.clone())
-            })
+    /// Undo the latest recorded act and advance the session cursor on success.
+    ///
+    /// # Errors
+    /// Returns an error if history is off or the act cannot be undone.
+    #[allow(
+        clippy::result_large_err,
+        reason = "Undo is also an act script and uses the same result type."
+    )]
+    pub fn undo(&self) -> Result<ActOutcome, ActError> {
+        let history = self.ui.history().ok_or(ActError::HistoryOff)?;
+        let before = self.ui.revision();
+        let report = history.undo_agent(&self.ui)?;
+        Ok(ActOutcome {
+            values: Vec::new(),
+            diff: self.finish_diff(before),
+            undone: Some(report),
         })
     }
 
@@ -291,6 +315,10 @@ impl Agent {
             "act" => self
                 .act(rest)
                 .map_or_else(|e| e.to_reply(), |out| out.to_string()),
+            "undo" if rest.is_empty() => self
+                .undo()
+                .map_or_else(|e| e.to_reply(), |out| out.to_string()),
+            "undo" => "err expected undo".into(),
             "query" if rest.starts_with("--") => Parser::new(rest).search().map_or_else(
                 |e| format!("err {e}"),
                 |(kind, text, opts)| {
@@ -305,7 +333,9 @@ impl Agent {
                         .map_or_else(|e| format!("err {e}"), |out| out.to_string())
                 },
             ),
-            _ => format!("err unknown command `{cmd}` (try: hello, snapshot, diff, act, query)"),
+            _ => format!(
+                "err unknown command `{cmd}` (try: hello, snapshot, diff, act, undo, query)"
+            ),
         }
     }
 }

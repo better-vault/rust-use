@@ -5,15 +5,28 @@ use rust_use_agent::{
     UiAgentExt,
     ipc::{Client, Endpoint, IpcError, Server},
 };
-use rust_use_core::{ActionError, ActionSpec, Args, Behavior, Describe, Primitive, Ui, Value};
+use rust_use_core::{
+    ActionError, ActionSpec, Args, Behavior, Describe, History, Primitive, Ui, Value,
+};
 use std::{
     io::{Read, Write},
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 struct Counter(u32);
 impl Primitive for Counter {
     const NAME: &'static str = "counter";
+
+    fn checkpoint(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn restore(&mut self, saved: Box<dyn std::any::Any + Send>) {
+        if let Ok(saved) = saved.downcast::<Self>() {
+            *self = *saved;
+        }
+    }
 }
 impl Behavior for Counter {
     fn describe(&self, d: &mut Describe) {
@@ -227,5 +240,28 @@ fn client_act_waits_for_approval() -> Result<(), Box<dyn std::error::Error>> {
     assert!(approvals.approve(id));
     let reply = worker.join().map_err(|_| "client thread panicked")??;
     assert!(reply.starts_with("ok\n=> 1 1"), "{reply}");
+    Ok(())
+}
+
+#[test]
+fn undo_across_ipc_connections() -> Result<(), IpcError> {
+    let ui = screen();
+    let history = History::new();
+    let _registration = ui.record_history(&history);
+    let server = Server::new(&ui).endpoint(endpoint("undo")?).spawn()?;
+    let mut actor = Client::connect(server.endpoint())?;
+    assert!(
+        actor
+            .request("act counter inc; counter inc")?
+            .starts_with("ok")
+    );
+    drop(actor);
+    let mut client = Client::connect(server.endpoint())?;
+    assert_eq!(
+        client.request("undo")?,
+        "ok\nundone 1 components\nrev 5\n@1 counter =0 !inc !!confirmed_inc"
+    );
+    assert_eq!(client.request("diff")?, "rev 5");
+    assert_eq!(client.request("undo")?, "err undo: nothing to undo");
     Ok(())
 }

@@ -11,6 +11,7 @@ use rust_use_core::ComponentId;
   rust-use snapshot --from @101 --limit 50
   rust-use diff
   rust-use act 'board move e2e4; clock press'
+  rust-use undo
   rust-use query Country sw --from 50
   rust-use query --kind select Country
   rust-use raw echo hello
@@ -39,7 +40,7 @@ pub(crate) enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Read changes since the previous snapshot, act, or diff.
+    /// Read changes since the previous snapshot, act, undo, or diff.
     Diff,
     /// Run one or more action steps.
     Act {
@@ -49,6 +50,8 @@ pub(crate) enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         script: Vec<String>,
     },
+    /// Undo the latest recorded agent act.
+    Undo,
     /// Search components or list a component's options.
     #[command(group(clap::ArgGroup::new("component_search").args(["kind", "search_text"])))]
     Query {
@@ -84,6 +87,13 @@ pub(crate) enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_undo_command() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["rust-use", "undo"])?;
+        assert!(matches!(cli.command, Command::Undo));
+        Ok(())
+    }
 
     #[test]
     fn parse_atomic_act_flag() -> Result<(), clap::Error> {

@@ -98,10 +98,11 @@ assert_eq!(settings.read(|s| s.tabs.is_visible("privacy")), Some(true));
 pub use rust_use_core::{
     ActionError, ActionRequest, ActionSpec, Approvals, Args, Behavior, ChangeEvent, ChangeKind,
     ChangeSet, ChangeSource, Combobox, ComponentId, ComponentInfo, Decision, Describe, Dialog,
-    DragDrop, Field, Handle, InlineEdit, InvokeError, Key, List, Menu, MenuItem, Orientation, Page,
-    ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref, Resize, ResolveError,
-    RovingFocus, Selection, SelectionMode, Subscription, Tabs, TextInput, Toast, ToastLevel,
-    ToastMessage, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value, Viewport,
+    DragDrop, Field, Handle, History, InlineEdit, InvokeError, Key, List, Menu, MenuItem,
+    Orientation, Page, ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref,
+    Resize, ResolveError, RovingFocus, Selection, SelectionMode, Subscription, Tabs, TextInput,
+    Toast, ToastLevel, ToastMessage, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, UndoError,
+    UndoReport, Value, Viewport,
 };
 
 #[cfg(feature = "agent")]
@@ -164,10 +165,11 @@ pub mod prelude {
     pub use crate::mcp::{Endpoint as McpEndpoint, McpError, McpServer};
     pub use crate::{
         ActionError, ActionSpec, Approvals, Args, Behavior, ChangeSource, Combobox, ComponentId,
-        Decision, Describe, Dialog, DragDrop, Field, Handle, InlineEdit, Key, List, Menu, MenuItem,
-        Orientation, Page, ParamSpec, PendingApproval, Popup, Press, Primitive, Query, Range, Ref,
-        Resize, RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast, ToastLevel, Toggle,
-        Transfer, Tree, TreeRow, Tx, Typeahead, Ui, Value, Viewport,
+        Decision, Describe, Dialog, DragDrop, Field, Handle, History, InlineEdit, Key, List, Menu,
+        MenuItem, Orientation, Page, ParamSpec, PendingApproval, Popup, Press, Primitive, Query,
+        Range, Ref, Resize, RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast,
+        ToastLevel, Toggle, Transfer, Tree, TreeRow, Tx, Typeahead, Ui, UndoError, UndoReport,
+        Value, Viewport,
     };
     #[cfg(feature = "gpui")]
     pub use crate::{HandleExt, UiBinding, UiExt};

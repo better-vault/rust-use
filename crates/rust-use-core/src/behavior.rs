@@ -70,7 +70,7 @@ pub trait Primitive: Behavior {
     /// Kebab-case component kind.
     const NAME: &'static str;
 
-    /// Capture the primitive's state for an atomic action batch.
+    /// Capture the primitive's state for atomic action batches and agent undo.
     ///
     /// The default returns `None`, which excludes this primitive from atomic batches.
     /// Return an owned snapshot of all mutable state an action can change, including

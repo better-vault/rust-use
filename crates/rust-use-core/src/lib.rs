@@ -15,6 +15,8 @@ mod describe;
 
 mod error;
 
+mod history;
+
 mod ui;
 
 mod value;
@@ -28,6 +30,7 @@ pub use behaviors::{
 };
 pub use describe::Describe;
 pub use error::{ActionError, InvokeError, ResolveError};
+pub use history::{History, UndoError, UndoReport};
 pub use ui::{
     ChangeEvent, ChangeKind, ChangeSet, ComponentId, ComponentInfo, Handle, Ref, Subscription, Tx,
     Ui,
@@ -36,6 +39,7 @@ pub use value::{Args, Value};
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::ui::Act;
     use crate::{ActionError, ActionSpec, Args, Value};
     pub use serde_json;
 

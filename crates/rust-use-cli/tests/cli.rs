@@ -1,11 +1,24 @@
 //! Drive a live app through independent CLI processes.
 use rust_use_agent::ipc::{Endpoint, Server};
-use rust_use_core::{ActionError, ActionSpec, Args, Behavior, Describe, Primitive, Ui, Value};
+use rust_use_core::{
+    ActionError, ActionSpec, Args, Behavior, Describe, History, Primitive, Ui, Value,
+};
 use std::{fs, process::Command, sync::mpsc, time::Duration};
 
+#[derive(Clone)]
 struct Button(bool);
 impl Primitive for Button {
     const NAME: &'static str = "button";
+
+    fn checkpoint(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn restore(&mut self, saved: Box<dyn std::any::Any + Send>) {
+        if let Ok(saved) = saved.downcast::<Self>() {
+            *self = *saved;
+        }
+    }
 }
 impl Behavior for Button {
     fn describe(&self, d: &mut Describe) {
@@ -114,5 +127,42 @@ fn cli_session() -> Result<(), Box<dyn std::error::Error>> {
     assert!(diagnostic.contains("ipc"));
     fs::remove_file(&path)?;
     fs::remove_file(path.with_extension("rev.lock"))?;
+    Ok(())
+}
+
+#[test]
+fn cli_undo_updates_the_saved_cursor() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = Endpoint::new(&format!("cli-{}-undo", std::process::id()))?;
+    let ui = Ui::new();
+    ui.mount(Button(false));
+    let history = History::new();
+    let _registration = ui.record_history(&history);
+    let _server = Server::new(&ui).endpoint(endpoint.clone()).spawn()?;
+    let run = |args: &[&str], code| -> Result<String, Box<dyn std::error::Error>> {
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-use"))
+            .args(["--app", endpoint.name()])
+            .args(args)
+            .output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    assert_eq!(
+        run(&["act", "button", "press"], 0)?,
+        "ok\nrev 2\n@1 button =true !press"
+    );
+    assert_eq!(
+        run(&["undo"], 0)?,
+        "ok\nundone 1 components\nrev 3\n@1 button =false !press"
+    );
+    assert_eq!(run(&["undo"], 1)?, "err undo: nothing to undo");
+    assert_eq!(run(&["diff"], 0)?, "rev 3");
+    let path = endpoint.revision_path();
+    fs::remove_file(path.with_extension("rev.lock"))?;
+    fs::remove_file(path)?;
     Ok(())
 }

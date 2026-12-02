@@ -14,9 +14,11 @@ use std::{
 };
 
 use crate::approvals::Registration;
+use crate::history::{ActRecord, Snapshot, UndoTarget};
 use crate::{
     ActionError, ActionRequest, ActionSpec, Approvals, Args, Behavior, ChangeSource, Decision,
-    Describe, InvokeError, Page, Primitive, Query, ResolveError, Value,
+    Describe, History, InvokeError, Page, Primitive, Query, ResolveError, UndoError, UndoReport,
+    Value,
 };
 
 /// Stable numeric component identifier, displayed as `@1`, `@2`, etc.
@@ -127,7 +129,7 @@ pub enum ChangeKind {
     Pending,
     /// An agent action failed without reporting a primitive state change.
     Error,
-    /// An atomic batch restored the primitive's checkpoint.
+    /// An atomic batch or undo restored the primitive's checkpoint.
     Restored,
     /// App code directly updated the primitive.
     Updated,
@@ -155,8 +157,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 trait Erased: Behavior {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn checkpoint(&self) -> Option<Box<dyn Any + Send>>;
-    fn restore(&mut self, saved: Box<dyn Any + Send>);
+    fn checkpoint(&self) -> Option<Snapshot>;
+    fn restore(&mut self, saved: Snapshot);
 }
 
 impl<P: Primitive> Erased for P {
@@ -168,11 +170,11 @@ impl<P: Primitive> Erased for P {
         self
     }
 
-    fn checkpoint(&self) -> Option<Box<dyn Any + Send>> {
+    fn checkpoint(&self) -> Option<Snapshot> {
         Primitive::checkpoint(self)
     }
 
-    fn restore(&mut self, saved: Box<dyn Any + Send>) {
+    fn restore(&mut self, saved: Snapshot) {
         Primitive::restore(self, saved);
     }
 }
@@ -276,6 +278,7 @@ struct Inner {
     session: u64,
     state: Mutex<Registry>,
     approver: Mutex<Option<Arc<Registration>>>,
+    history: Mutex<Option<Arc<History>>>,
     interceptors: Hooks<Interceptor>,
     subscribers: Hooks<Subscriber>,
 }
@@ -294,6 +297,7 @@ impl Default for Inner {
             session,
             state: Mutex::default(),
             approver: Mutex::default(),
+            history: Mutex::default(),
             interceptors: Arc::default(),
             subscribers: Arc::default(),
         }
@@ -545,7 +549,30 @@ impl Ui {
         args: impl Into<Args>,
         source: ChangeSource,
     ) -> Result<Value, InvokeError> {
-        self.invoke_with(r.into(), action, &args.into(), source, None)
+        if source == ChangeSource::Agent {
+            return self.agent_act(|act| act.invoke(r, action, args));
+        }
+        self.invoke_with(
+            r.into(),
+            action,
+            &args.into(),
+            source,
+            Dispatch::Direct(None),
+        )
+    }
+
+    /// Group the bridge's invocations into a single history entry.
+    #[doc(hidden)]
+    pub fn agent_act<T>(&self, f: impl FnOnce(&mut Act<'_>) -> T) -> T {
+        let mut act = Act {
+            ui: self,
+            record: self.history().map(ActRecord::new),
+        };
+        let result = f(&mut act);
+        if let Some(record) = act.record {
+            record.finish(self.session());
+        }
+        result
     }
 
     fn invoke_with(
@@ -554,11 +581,11 @@ impl Ui {
         action: &str,
         args: &Args,
         source: ChangeSource,
-        tx: Option<&mut Tx<'_>>,
+        mut dispatch: Dispatch<'_, '_>,
     ) -> Result<Value, InvokeError> {
         let (id, cell) = self.target(r, source)?;
         let guard = lock(&cell);
-        if tx.is_none() && guard.reserved {
+        if !dispatch.is_atomic() && guard.reserved {
             return Err(InvokeError::TransactionActive(id));
         }
         let state = lock(&self.inner.state);
@@ -569,9 +596,11 @@ impl Ui {
             .ok_or_else(|| missing(id))?;
         let (name, label) = (entry.name, entry.label.clone());
         drop(state);
-        let (mut guard, mut spec) = self.check_action(guard, id, name, action, source)?;
+        let (mut guard, mut spec) =
+            self.check_action(guard, id, name, action, source, dispatch.record())?;
         let confirm = spec.and_then(|a| a.confirm);
         let hooks = lock(&self.inner.interceptors).clone();
+        let mut approval = None;
         if !hooks.is_empty() || (source == ChangeSource::Agent && confirm.is_some()) {
             drop(guard);
             let request = ActionRequest {
@@ -583,11 +612,7 @@ impl Ui {
                 source,
                 confirm,
             };
-            for hook in hooks {
-                if let Decision::Deny(reason) = hook(&request) {
-                    return Err(InvokeError::Denied(reason));
-                }
-            }
+            authorize(&hooks, &request).map_err(InvokeError::Denied)?;
             if source == ChangeSource::Agent
                 && let Some(text) = confirm
             {
@@ -595,15 +620,21 @@ impl Ui {
                 let approver = lock(&self.inner.approver)
                     .clone()
                     .ok_or_else(|| InvokeError::Denied(format!("needs a person: {text}")))?;
-                let _pending = self.begin_pending(&request)?;
-                approver.wait(&request, text).map_err(InvokeError::Denied)?;
+                let pending = self.begin_pending(&request)?;
+                let decision = approver.wait(&request, text);
+                approval = pending.finish();
+                if let (Some(record), Some((before, after))) = (dispatch.record(), approval) {
+                    record.advance(id, before, before, after);
+                }
+                decision.map_err(InvokeError::Denied)?;
             }
             guard = lock(&cell);
             self.resolve_for(id, source)?;
-            if tx.is_none() && guard.reserved {
+            if !dispatch.is_atomic() && guard.reserved {
                 return Err(InvokeError::TransactionActive(id));
             }
-            (guard, spec) = self.check_action(guard, id, name, action, source)?;
+            (guard, spec) =
+                self.check_action(guard, id, name, action, source, dispatch.record())?;
             let updated = spec.and_then(|a| a.confirm);
             if source == ChangeSource::Agent
                 && updated != confirm
@@ -612,18 +643,15 @@ impl Ui {
                 return Err(InvokeError::Denied(format!("needs a person: {text}")));
             }
         }
-        if let Some(tx) = tx {
-            tx.touch(id);
-        }
+        let start = dispatch.capture(self, id, &*guard.primitive, approval);
         let before = spec.filter(|a| a.describe_on_rejection).map(|_| {
             let mut describe = Describe::new();
             guard.primitive.describe(&mut describe);
             describe
         });
-        let result = guard
-            .primitive
-            .invoke(action, args)
-            .ok_or_else(|| unknown(&*guard.primitive, name, action))?;
+        let Some(result) = guard.primitive.invoke(action, args) else {
+            return Err(unknown(&*guard.primitive, name, action));
+        };
         let changed = matches!(&result, Err(ActionError::Rejected(_)))
             && before.is_some_and(|before| {
                 let mut after = Describe::new();
@@ -631,8 +659,13 @@ impl Ui {
                 before != after
             });
         let event = self.action_event(id, action, source, result.as_ref().err(), changed);
+        if let (Some(record), Some(start), Some((before, event))) =
+            (dispatch.record(), start, &event)
+        {
+            record.advance(id, start, *before, event.revision);
+        }
         drop(guard);
-        if let Some(event) = event {
+        if let Some((_, event)) = event {
             self.notify(&event);
         }
         result.map_err(InvokeError::from)
@@ -649,13 +682,15 @@ impl Ui {
             .get_mut(&id)
             .filter(|e| e.accessible(source))
             .ok_or_else(|| missing(id))?;
+        let before = entry.revision;
         entry.pending.push((revision, action.into()));
         let event = state.event(id, ChangeKind::Pending, source);
         drop(state);
         let pending = PendingWait {
             ui: self,
             id,
-            revision,
+            revision: Some(revision),
+            before,
             source,
         };
         self.notify(&event);
@@ -669,6 +704,7 @@ impl Ui {
         name: &str,
         action: &str,
         source: ChangeSource,
+        record: Option<&mut ActRecord>,
     ) -> Result<(MutexGuard<'a, CellState>, Option<ActionSpec>), InvokeError> {
         let p = &*guard.primitive;
         if !p.owns(action) {
@@ -677,8 +713,11 @@ impl Ui {
         if !p.is_enabled(action) {
             let error = ActionError::Disabled(action.into());
             let event = self.action_event(id, action, source, Some(&error), false);
-            drop(guard);
-            if let Some(event) = event {
+            if let Some((before, event)) = event {
+                if let Some(record) = record {
+                    record.advance(id, before, before, event.revision);
+                }
+                drop(guard);
                 self.notify(&event);
             }
             return Err(error.into());
@@ -695,7 +734,7 @@ impl Ui {
         source: ChangeSource,
         error: Option<&ActionError>,
         changed: bool,
-    ) -> Option<ChangeEvent> {
+    ) -> Option<(u64, ChangeEvent)> {
         let kind = if error.is_none() || changed {
             ChangeKind::Action(action.into())
         } else if source == ChangeSource::Agent {
@@ -712,7 +751,8 @@ impl Ui {
             }
             Some(_) => (),
         }
-        Some(state.event(id, kind, source))
+        let before = entry.revision;
+        Some((before, state.event(id, kind, source)))
     }
 
     /// Run a batch of checkpointed actions from the given source.
@@ -734,16 +774,37 @@ impl Ui {
         source: ChangeSource,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
+        let record = if source == ChangeSource::Agent {
+            self.history().map(ActRecord::new)
+        } else {
+            None
+        };
+        self.transaction_with(source, record, f)
+    }
+
+    fn transaction_with<T, E>(
+        &self,
+        source: ChangeSource,
+        record: Option<ActRecord>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut tx = Tx {
             ui: self,
             source,
             checkpoints: BTreeMap::new(),
             touched: Vec::new(),
+            record,
         };
         let result = f(&mut tx);
         let events = if result.is_err() {
             tx.restore()
         } else {
+            if let Some(mut record) = tx.record.take() {
+                for (id, change) in &mut record.components {
+                    change.saved = tx.checkpoints.get_mut(id).and_then(|cp| cp.saved.take());
+                }
+                record.finish(self.session());
+            }
             Vec::new()
         };
         drop(tx);
@@ -799,6 +860,115 @@ impl Ui {
         }
     }
 
+    /// Install history for agent acts. Replacing or dropping the registration stops
+    /// recording to that history. Acts already in progress retain their registration.
+    pub fn record_history(&self, history: &History) -> Subscription {
+        let registration = Arc::new(history.clone());
+        let previous = lock(&self.inner.history).replace(registration.clone());
+        drop(previous);
+        let identity = Arc::downgrade(&registration);
+        let inner = Arc::downgrade(&self.inner);
+        Subscription {
+            unregister: Some(Box::new(move || {
+                if let Some(inner) = inner.upgrade() {
+                    let mut slot = lock(&inner.history);
+                    if slot
+                        .as_ref()
+                        .is_some_and(|r| identity.as_ptr() == Arc::as_ptr(r))
+                    {
+                        let removed = slot.take();
+                        drop(slot);
+                        drop(removed);
+                    }
+                }
+            })),
+        }
+    }
+
+    /// Return the installed history, if recording is enabled.
+    pub fn history(&self) -> Option<History> {
+        lock(&self.inner.history).as_deref().cloned()
+    }
+
+    pub(crate) fn undo_history(&self, history: &History) -> Result<UndoReport, UndoError> {
+        let session = self.session();
+        let (act, targets) = history.latest(session)?;
+        let hooks = lock(&self.inner.interceptors).clone();
+        let args = Args::default();
+        let mut cells = Vec::with_capacity(targets.len());
+        // Check permissions before reserving components. Hooks can read or update the UI.
+        for target in &targets {
+            let (cell, component, label) = {
+                let state = lock(&self.inner.state);
+                let entry = target.validate(&state)?;
+                (entry.cell.clone(), entry.name, entry.label.clone())
+            };
+            let request = ActionRequest {
+                id: target.component,
+                component,
+                label: label.as_deref(),
+                action: "undo",
+                args: &args,
+                source: ChangeSource::Agent,
+                confirm: None,
+            };
+            authorize(&hooks, &request).map_err(UndoError::Denied)?;
+            cells.push(cell);
+        }
+        let reservations = targets
+            .iter()
+            .zip(cells)
+            .map(|(target, cell)| {
+                Reservation::acquire(cell).ok_or(UndoError::Conflict {
+                    component: target.component,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut entry = {
+            let state = lock(&self.inner.state);
+            for target in &targets {
+                target.validate(&state)?;
+            }
+            history.take(session, act).ok_or(UndoError::Empty)?
+        };
+        let mut events = Vec::with_capacity(targets.len());
+        for (target, reservation) in targets.iter().zip(&reservations) {
+            let component = target.component;
+            let change = entry.components.get_mut(&component);
+            if let Some(change) = change
+                && let Some(saved) = change.saved.take()
+            {
+                let (before, event) =
+                    self.restore_checkpoint(component, reservation, saved, ChangeSource::Agent);
+                // Advance the predecessor only across a verified, uninterrupted sequence.
+                if before == Some(target.revision) {
+                    history.rebase(session, component, change.before, event.revision);
+                }
+                events.push(event);
+            }
+        }
+        drop(reservations);
+        let components = events.iter().map(|event| event.id).collect();
+        for event in events {
+            self.notify(&event);
+        }
+        Ok(UndoReport { act, components })
+    }
+
+    fn restore_checkpoint(
+        &self,
+        id: ComponentId,
+        reservation: &Reservation,
+        saved: Snapshot,
+        source: ChangeSource,
+    ) -> (Option<u64>, ChangeEvent) {
+        let mut guard = lock(&reservation.0);
+        guard.primitive.restore(saved);
+        let mut state = lock(&self.inner.state);
+        let before = state.entries.get(&id).map(|entry| entry.revision);
+        (before, state.event(id, ChangeKind::Restored, source))
+    }
+
     /// Register a veto hook for every source, in registration order.
     pub fn intercept(
         &self,
@@ -820,32 +990,157 @@ impl Ui {
     }
 }
 
+impl UndoTarget {
+    fn validate<'a>(&self, state: &'a Registry) -> Result<&'a Entry, UndoError> {
+        let component = self.component;
+        let entry = state
+            .entries
+            .get(&component)
+            .ok_or(UndoError::Unmounted { component })?;
+        if entry.revision > self.revision {
+            return Err(UndoError::Conflict { component });
+        }
+        Ok(entry)
+    }
+}
+
 struct PendingWait<'a> {
     ui: &'a Ui,
     id: ComponentId,
-    revision: u64,
+    revision: Option<u64>,
+    before: u64,
     source: ChangeSource,
+}
+
+impl PendingWait<'_> {
+    fn finish(mut self) -> Option<(u64, u64)> {
+        self.complete()
+    }
+
+    fn complete(&mut self) -> Option<(u64, u64)> {
+        let revision = self.revision.take()?;
+        let mut state = lock(&self.ui.inner.state);
+        let entry = state.entries.get_mut(&self.id)?;
+        let contiguous = entry.revision == revision;
+        entry.pending.retain(|(started, _)| *started != revision);
+        let event = state.event(self.id, ChangeKind::Pending, self.source);
+        drop(state);
+        self.ui.notify(&event);
+        contiguous.then_some((self.before, event.revision))
+    }
 }
 
 impl Drop for PendingWait<'_> {
     fn drop(&mut self) {
-        let mut state = lock(&self.ui.inner.state);
-        let Some(entry) = state.entries.get_mut(&self.id) else {
-            return;
-        };
-        entry
-            .pending
-            .retain(|(revision, _)| *revision != self.revision);
-        let event = state.event(self.id, ChangeKind::Pending, self.source);
-        drop(state);
-        self.ui.notify(&event);
+        self.complete();
+    }
+}
+
+struct Reservation(Cell);
+
+impl Reservation {
+    fn acquire(cell: Cell) -> Option<Self> {
+        let mut guard = lock(&cell);
+        if guard.reserved {
+            return None;
+        }
+        guard.reserved = true;
+        drop(guard);
+        Some(Self(cell))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        lock(&self.0).reserved = false;
     }
 }
 
 struct Checkpoint {
-    cell: Cell,
-    saved: Option<Box<dyn Any + Send>>,
+    reservation: Reservation,
+    saved: Option<Snapshot>,
     touched: bool,
+}
+
+enum Dispatch<'a, 'ui> {
+    Direct(Option<&'a mut ActRecord>),
+    Atomic(&'a mut Tx<'ui>),
+}
+
+impl Dispatch<'_, '_> {
+    fn is_atomic(&self) -> bool {
+        matches!(self, Self::Atomic(_))
+    }
+
+    fn capture(
+        &mut self,
+        ui: &Ui,
+        id: ComponentId,
+        primitive: &dyn Erased,
+        approval: Option<(u64, u64)>,
+    ) -> Option<u64> {
+        let atomic = self.is_atomic();
+        if let Self::Atomic(tx) = self {
+            tx.touch(id);
+        }
+        let record = self.record()?;
+        let revision = lock(&ui.inner.state).entries[&id].revision;
+        // Skip this invocation's own approval notices when linking consecutive acts.
+        let before = approval
+            .filter(|&(_, after)| after == revision)
+            .map_or(revision, |(before, _)| before);
+        record.capture(id, before, revision, || {
+            if atomic { None } else { primitive.checkpoint() }
+        });
+        Some(revision)
+    }
+
+    fn record(&mut self) -> Option<&mut ActRecord> {
+        match self {
+            Self::Direct(record) => record.as_deref_mut(),
+            Self::Atomic(tx) => tx.record.as_mut(),
+        }
+    }
+}
+
+/// One bridge act, optionally recording checkpoints for history.
+#[doc(hidden)]
+pub struct Act<'a> {
+    ui: &'a Ui,
+    record: Option<ActRecord>,
+}
+
+impl Act<'_> {
+    /// Invoke one step within this act.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Ui::invoke`].
+    pub fn invoke(
+        &mut self,
+        r: impl Into<Ref>,
+        action: &str,
+        args: impl Into<Args>,
+    ) -> Result<Value, InvokeError> {
+        self.ui.invoke_with(
+            r.into(),
+            action,
+            &args.into(),
+            ChangeSource::Agent,
+            Dispatch::Direct(self.record.as_mut()),
+        )
+    }
+
+    /// Execute this act as one atomic batch.
+    ///
+    /// # Errors
+    /// Returns the closure's error if the batch is rolled back.
+    pub fn transaction<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.ui
+            .transaction_with(ChangeSource::Agent, self.record.take(), f)
+    }
 }
 
 /// Action dispatch within a [`Ui::transaction`].
@@ -854,6 +1149,7 @@ pub struct Tx<'a> {
     source: ChangeSource,
     checkpoints: BTreeMap<ComponentId, Checkpoint>,
     touched: Vec<ComponentId>,
+    record: Option<ActRecord>,
 }
 
 impl Tx<'_> {
@@ -891,7 +1187,7 @@ impl Tx<'_> {
         self.checkpoints.insert(
             id,
             Checkpoint {
-                cell,
+                reservation: Reservation(cell),
                 saved: Some(saved),
                 touched: false,
             },
@@ -910,8 +1206,13 @@ impl Tx<'_> {
         args: impl Into<Args>,
     ) -> Result<Value, InvokeError> {
         let id = self.prepare(target)?;
-        self.ui
-            .invoke_with(id.into(), action, &args.into(), self.source, Some(self))
+        self.ui.invoke_with(
+            id.into(),
+            action,
+            &args.into(),
+            self.source,
+            Dispatch::Atomic(self),
+        )
     }
 
     fn touch(&mut self, id: ComponentId) {
@@ -929,20 +1230,25 @@ impl Tx<'_> {
             .rev()
             .filter_map(|id| {
                 let checkpoint = self.checkpoints.get_mut(id)?;
-                let mut guard = lock(&checkpoint.cell);
-                guard.primitive.restore(checkpoint.saved.take()?);
-                Some(lock(&self.ui.inner.state).event(*id, ChangeKind::Restored, self.source))
+                let (_, event) = self.ui.restore_checkpoint(
+                    *id,
+                    &checkpoint.reservation,
+                    checkpoint.saved.take()?,
+                    self.source,
+                );
+                Some(event)
             })
             .collect()
     }
 }
 
-impl Drop for Tx<'_> {
-    fn drop(&mut self) {
-        for checkpoint in self.checkpoints.values() {
-            lock(&checkpoint.cell).reserved = false;
+fn authorize(hooks: &[Arc<Interceptor>], request: &ActionRequest<'_>) -> Result<(), String> {
+    for hook in hooks {
+        if let Decision::Deny(reason) = hook(request) {
+            return Err(reason);
         }
     }
+    Ok(())
 }
 
 fn enabled(p: &dyn Erased) -> Vec<ActionSpec> {

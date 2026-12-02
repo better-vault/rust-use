@@ -216,7 +216,7 @@ impl<E: Endpoint> McpServer<E> {
     }
 
     #[tool(
-        description = "Run <ref> <action> [args] steps separated by ';'. Ref is @id, label or kind. Set atomic to roll back on failure. Returns changes."
+        description = "Run <ref> <action> [args] steps separated by ';'. Ref is @id, label or kind. Set atomic to roll back on failure. Send 'undo' by itself to undo the latest recorded act. Returns changes."
     )]
     fn act(&self, Parameters(input): Parameters<Act>) -> CallToolResult {
         self.reply(&act_request(&input.script, input.atomic.unwrap_or(false)))
@@ -252,6 +252,24 @@ impl<E: Endpoint> ServerHandler for McpServer<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn act_tool_dispatches_standalone_undo() -> Result<(), serde_json::Error> {
+        use rust_use_core::{History, Ui};
+
+        let ui = Ui::new();
+        let _registration = ui.record_history(&History::new());
+        let server = McpServer::new(crate::Agent::new(&ui));
+        let args = serde_json::from_value(serde_json::json!({"script": "undo"}))?;
+        let reply = server.act(Parameters(args));
+        assert_eq!(
+            reply.content[0]
+                .as_text()
+                .map(|content| content.text.as_str()),
+            Some("err undo: nothing to undo")
+        );
+        Ok(())
+    }
 
     #[test]
     fn atomic_tool_option_adds_the_directive() -> Result<(), serde_json::Error> {

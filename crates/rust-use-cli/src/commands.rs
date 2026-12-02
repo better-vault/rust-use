@@ -49,6 +49,7 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             limit,
         } => (snapshot_request(verbose, from, limit), cursor()?),
         Command::Act { atomic, script } => (act_request(&script.join(" "), atomic), cursor()?),
+        Command::Undo => ("undo".into(), cursor()?),
         Command::Diff => ("diff".into(), cursor()?),
         Command::Query {
             target,

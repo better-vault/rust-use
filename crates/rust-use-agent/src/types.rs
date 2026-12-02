@@ -1,5 +1,7 @@
 use crate::format;
-use rust_use_core::{Args, ComponentId, ComponentInfo, InvokeError, Page, Ref, Value};
+use rust_use_core::{
+    Args, ComponentId, ComponentInfo, InvokeError, Page, Ref, UndoError, UndoReport, Value,
+};
 use serde_json::json;
 use std::fmt::{self, Display, Formatter};
 
@@ -210,11 +212,16 @@ pub struct ActOutcome {
     pub values: Vec<(usize, Value)>,
     /// Changes during dispatch.
     pub diff: Diff,
+    /// The restored act when the script was an undo.
+    pub undone: Option<UndoReport>,
 }
 
 impl Display for ActOutcome {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "ok")?;
+        if let Some(report) = &self.undone {
+            write!(f, "\nundone {} components", report.components.len())?;
+        }
         for (index, v) in &self.values {
             write!(f, "\n=> {index} ")?;
             format::value(f, v)?;
@@ -226,6 +233,12 @@ impl Display for ActOutcome {
 /// Syntax or dispatch failure.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ActError {
+    /// The registry has no installed history.
+    #[error("undo: history is off (Ui::record_history)")]
+    HistoryOff,
+    /// The requested restoration could not be applied.
+    #[error("undo: {0}")]
+    Undo(#[from] UndoError),
     /// Invalid text script.
     #[error("parse error at {line}:{column}: {message}")]
     Parse {
@@ -280,7 +293,7 @@ impl ActError {
     /// Render the wire protocol failure reply.
     pub fn to_reply(&self) -> String {
         match self {
-            Self::Parse { .. } => format!("err {self}"),
+            Self::Parse { .. } | Self::HistoryOff | Self::Undo(_) => format!("err {self}"),
             Self::Step {
                 index,
                 step,

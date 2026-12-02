@@ -96,7 +96,7 @@ rev 9
 ```
 
 The bridge remembers the last revision each agent session saw. `diff` with no argument means
-"since my last snapshot, diff or act". `diff <n>` starts from revision `n` and advances the
+"since my last snapshot, diff, act or undo". `diff <n>` starts from revision `n` and advances the
 session cursor to the returned revision. The CLI saves `<session hex>:<revision>` in
 `<app>.rev` across invocations. Before sending `diff`, it checks the session and revision with
 `hello` on the same connection. A saved revision from a different or unknown session, or one
@@ -168,6 +168,30 @@ rolled back
 rev 10
 @2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" turn=w error="illegal move e2e5 (legal: a7a5 a7a6 …)" !move(uci) !reset
 ```
+
+## Undo
+
+Send `undo`, run `rust-use undo`, or pass `undo` as the entire script to `act`
+(including the MCP `act` tool).
+Undo restores the primitive checkpoints from the latest agent act recorded by
+`Ui::record_history`. One act includes every invoked step of a script, including the
+applied portion of a failed non-atomic script. A rolled-back atomic script adds no
+history entry.
+
+A successful reply includes the number of restored components followed by the diff,
+and advances the session cursor:
+
+```
+ok
+undone 1 components
+rev 10
+@2 board "Chess board" ="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" turn=w !move(uci) !reset
+```
+
+Undo removes the restored act from history. If a touched component changed after
+the act, was unmounted, or did not provide a checkpoint, the entire undo is refused.
+Failures return `err undo: <reason>`. With recording disabled, the reply is
+`err undo: history is off (Ui::record_history)`.
 
 ## Query
 

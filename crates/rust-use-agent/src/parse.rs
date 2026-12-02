@@ -28,6 +28,11 @@ impl From<Syntax> for ActError {
     }
 }
 
+pub(crate) enum ParsedScript {
+    Undo,
+    Steps { atomic: bool, steps: Vec<Step> },
+}
+
 pub(crate) struct Parser<'a> {
     input: &'a str,
     rest: &'a str,
@@ -164,12 +169,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(crate) fn script(mut self) -> Result<(bool, Vec<Step>), Syntax> {
+    pub(crate) fn script(mut self) -> Result<ParsedScript, Syntax> {
         let header = atomic_header(self.rest);
         if let Some(rest) = header {
             self.rest = rest;
         }
         let mut steps = Vec::new();
+        let mut undo = false;
         loop {
             self.spaces();
             self.skip_comment();
@@ -180,8 +186,19 @@ impl<'a> Parser<'a> {
                 self.rest = &self.rest[1..];
                 continue;
             }
+            if undo {
+                return Err(self.error("undo must be the only step"));
+            }
+            let bare_undo = self.rest.starts_with("undo");
             let target = self.target()?;
             self.gap()?;
+            if bare_undo && target == Ref::from("undo") && self.boundary() {
+                if !steps.is_empty() || header.is_some() {
+                    return Err(self.error("undo must be the only step"));
+                }
+                undo = true;
+                continue;
+            }
             let action = self.word()?;
             let mut args = Vec::new();
             self.gap()?;
@@ -191,10 +208,16 @@ impl<'a> Parser<'a> {
             }
             steps.push(step(target, action, args));
         }
+        if undo {
+            return Ok(ParsedScript::Undo);
+        }
         if steps.is_empty() {
             return Err(self.error("expected an action step"));
         }
-        Ok((header.is_some(), steps))
+        Ok(ParsedScript::Steps {
+            atomic: header.is_some(),
+            steps,
+        })
     }
 
     pub(crate) fn query(mut self) -> Result<(Ref, Option<String>, usize), Syntax> {

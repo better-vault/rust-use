@@ -4,3 +4,5 @@
 bench/results/raw/
 .env
 bench/video/out/
+bench/match/out/
+bench/match/__pycache__/

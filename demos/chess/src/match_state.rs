@@ -1,4 +1,5 @@
 //! Hidden match presentation and chess clocks controlled through the referee IPC command.
+use crate::Board;
 use rust_use::prelude::*;
 use std::time::Instant;
 use thiserror::Error;
@@ -71,20 +72,26 @@ enum RefereeError {
     #[error("expected referee {0}")]
     Usage(&'static str),
     #[error(
-        "expected a referee command (players, clock, start, stop, tokens, status, result, or state)"
+        "expected a referee command (players, clock, start, stop, tokens, status, result, state, or moves)"
     )]
     UnknownCommand,
     #[error("referee requests must be a single line")]
     Multiline,
     #[error("match unavailable")]
     Unavailable,
+    #[error("board unavailable")]
+    BoardUnavailable,
 }
 
-pub(crate) fn handle(state: &Handle<Match>, request: &str) -> String {
-    request_reply(state, request).unwrap_or_else(|err| format!("err {err}"))
+pub(crate) fn handle(state: &Handle<Match>, board: &Handle<Board>, request: &str) -> String {
+    request_reply(state, board, request).unwrap_or_else(|err| format!("err {err}"))
 }
 
-fn request_reply(state: &Handle<Match>, request: &str) -> Result<String, RefereeError> {
+fn request_reply(
+    state: &Handle<Match>,
+    board: &Handle<Board>,
+    request: &str,
+) -> Result<String, RefereeError> {
     let request = request.trim();
     if request.contains(['\n', '\r']) {
         return Err(RefereeError::Multiline);
@@ -152,6 +159,10 @@ fn request_reply(state: &Handle<Match>, request: &str) -> Result<String, Referee
             })
             .ok_or(RefereeError::Unavailable),
         "state" => Err(RefereeError::Usage("state")),
+        "moves" if args.is_empty() => board
+            .read(|b| b.history_san().join("\n"))
+            .ok_or(RefereeError::BoardUnavailable),
+        "moves" => Err(RefereeError::Usage("moves")),
         _ => Err(RefereeError::UnknownCommand),
     }
 }
@@ -205,8 +216,9 @@ mod tests {
 
     #[test]
     fn referee_commands_update_the_match_and_report_live_state() -> Result<(), serde_json::Error> {
-        let state = Ui::new().mount(Match::default());
-        let command = |request| handle(&state, request);
+        let app = ChessApp::new();
+        let state = &app.match_state;
+        let command = |request| handle(state, &app.board, request);
         let status = || serde_json::from_str::<Value>(&command("state"));
         assert_eq!(command("players Claude Opus 5.5 | GPT-6.2 Sol"), "ok");
         assert_eq!(
@@ -265,6 +277,7 @@ mod tests {
     fn invalid_referee_commands_return_errors_without_mutating_state() {
         let ui = Ui::new();
         let state = ui.mount(Match::default());
+        let board = ui.mount(Board::default());
         let before = ui.agent().snapshot().revision;
         for request in [
             "",
@@ -286,9 +299,10 @@ mod tests {
             "tokens 1 2 3",
             "result",
             "state now",
+            "moves now",
             "status thinking\nstop",
         ] {
-            let reply = handle(&state, request);
+            let reply = handle(&state, &board, request);
             assert!(reply.starts_with("err "), "{request:?}: {reply}");
         }
         assert_eq!(ui.agent().snapshot().revision, before);
@@ -299,8 +313,10 @@ mod tests {
         let app = ChessApp::new();
         let agent = app.ui.agent();
         let before = agent.snapshot();
-        assert_eq!(handle(&app.match_state, "players Claude | Sol"), "ok");
-        assert_eq!(handle(&app.match_state, "status Thinking…"), "ok");
+        let command = |request| handle(&app.match_state, &app.board, request);
+        assert_eq!(command("players Claude | Sol"), "ok");
+        assert_eq!(command("status Thinking…"), "ok");
+        assert_eq!(command("moves"), "");
         let snapshot = agent.snapshot();
         assert_eq!(snapshot.components.len(), 1);
         assert_eq!(snapshot.components[0].id, app.board.id());
@@ -316,6 +332,10 @@ mod tests {
                 .is_err()
         );
         assert_eq!(agent.act("board move e2e4")?.values, [(1, json!("e4"))]);
+        agent.act("board move e7e5")?;
+        assert_eq!(command("moves"), "e4\ne5");
+        agent.act("board undo")?;
+        assert_eq!(command("moves"), "e4");
         Ok(())
     }
 }

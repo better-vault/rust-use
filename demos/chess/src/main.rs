@@ -3,7 +3,8 @@ mod view;
 
 use chess_demo::ChessApp;
 use gpui::{
-    Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    Application, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, prelude::*, px,
+    size,
 };
 use view::{ChessWindow, Pieces};
 
@@ -29,6 +30,11 @@ fn main() -> gpui::Result<()> {
                 appears_transparent: true,
                 ..Default::default()
             }),
+            kind: if std::env::var("RUST_USE_CHESS_ON_TOP").as_deref() == Ok("1") {
+                WindowKind::PopUp
+            } else {
+                WindowKind::Normal
+            },
             ..Default::default()
         };
         match cx.open_window(options, |window, cx| {

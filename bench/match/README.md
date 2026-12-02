@@ -22,12 +22,19 @@ The player choices for either color are `opus`, `sol`, and `random`. The default
 legal moves and uses a seeded pseudorandom selection with a short simulated think. Leave the
 board controls to the players during the match.
 
-## Timing and fairness
+## Fairness
 
-- Both players start from the standard chess position and receive the same turn instructions, with
-  their color, opponent and remaining time filled in. Each attempt starts a fresh headless
-  process in an empty working directory. Claude Code uses the `opus` alias with Bash restricted to
-  `rust-use`. Codex targets `gpt-6.2-sol` with the requested workspace-write settings.
+- Model players start from the standard chess position and get the same instructions, with their
+  color, opponent and remaining time filled in. Both use the local `rust-use` MCP server to see
+  the board and play moves. The prompt requires them to choose their own moves and forbids chess
+  engines, chess libraries, files and the internet.
+- Disabling Opus's shell removes a way to run engines. Sol's shell runs in a read-only sandbox
+  without network access, which blocks downloading engines. Its MCP server runs outside the
+  command sandbox and can reach the demo socket. Both clients load only the match MCP configuration.
+
+## Timing and scoring
+
+- Each attempt starts a fresh headless process in an empty working directory.
 - The Python referee measures both clocks with monotonic time and sends their values to the demo
   for display. Each turn includes client startup, board verification and any retry. The referee
   stops the player at the deadline. Only an accepted move earns the increment. A move played before
@@ -37,23 +44,23 @@ board controls to the players during the match.
 - The board supplies legality and SAN. The referee checks that exactly one ply was added to
   the accepted history and the turn flipped, rolls back invalid attempts, and gives one retry
   on the same clock. Two failed attempts forfeit the game. The report counts failed attempts,
-  including any attempt interrupted by the clock. The models' replies are saved during the
-  match for usage accounting, while the board determines which move was played.
+  including any attempt interrupted by the clock. The board determines which move was played.
 - Thinking time is the clock time spent per turn, including retries and any unfinished turn.
   Average and longest think use that same set of turns. Match wall time runs from the first turn
   through the displayed result. Build, app startup and video post-processing are outside it.
-- Opus input includes uncached input, cache creation and cache reads. Sol input uses its reported
-  input count, which includes cached input. Charges and usage include any failed attempts with
-  reported usage. A total is unavailable if any contributing attempt lacks that metric. The
-  on-screen token counter uses known counts. Opus cost comes from its result events. Sol is
-  billed to the ChatGPT plan and reports no per-call price.
+- Opus input includes uncached input, cache creation and cache reads. Sol input already includes
+  cached tokens, and Sol output includes reasoning tokens. Totals add the reported usage and charges
+  across turns, including failed attempts and the unfinished turn. A metric is unavailable when
+  no turn reports it. Opus cost comes from its result events. Sol is billed to the ChatGPT plan.
 
 ## Output and video
 
 Each match writes `match.json`, `match.pgn` and `report.md` in a timestamped folder under
-`bench/match/out/`. Attempt logs and working directories under `out/sessions/` are temporary.
-For debugging, the most recent failed attempt's stdout and stderr are retained as
-`last-failed.jsonl` and `last-failed.stderr.log` in the run folder.
+`bench/match/out/`. Each turn's raw stdout events go to `turns/<ply>-<side>.jsonl`, using
+one-based ply numbers and `w` or `b` for the side. The file includes any retry and any output
+captured before a timeout. The referee deletes each attempt's session directory as soon as the
+attempt ends. `match.json` lists the calls per turn and `report.md` shows tool counts and any shell
+commands for each side.
 
 `--record` needs Swift, FFmpeg with H.264 encoding, and Screen Recording permission for the
 terminal. The chess window stays on top while playing and for three captures after the result.

@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 from pathlib import Path
+import random
 import signal
 import subprocess
 import tempfile
@@ -45,16 +46,76 @@ class RefereeTests(unittest.TestCase):
         self.assertEqual(usage.tokens, 17)
         self.assertIsNone(referee.parse_usage("opus", lines[:1]).tokens)
 
-    def test_codex_sums_nested_completions_and_preserves_unknowns(self):
+    def test_codex_sums_turn_completions_including_reasoning(self):
         lines = [
-            b'{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":7,"output_tokens":2}}',
-            b'{"type":"turn_completed","nested":[{"usage":{"input_tokens":3,"output_tokens":4}}]}',
+            b'{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":7,'
+            b'"output_tokens":2,"reasoning_output_tokens":3}}',
+            b'{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":6,'
+            b'"output_tokens":4,"reasoning_output_tokens":1}}',
             b'{"type":"item.completed","usage":{"input_tokens":999,"output_tokens":999}}',
             b'incomplete event',
         ]
-        self.assertEqual(referee.parse_usage("sol", lines), referee.Usage(15, 6))
+        self.assertEqual(referee.parse_usage("sol", lines), referee.Usage(20, 10))
         self.assertIsNone(referee.parse_usage("sol", lines[2:]).tokens)
         self.assertEqual(referee.parse_usage("random", []).tokens, 0)
+
+    def test_totals_sum_reported_metrics_and_keep_zero(self):
+        missing = referee.metrics(referee.Usage())
+        turns = [
+            referee.metrics(referee.Usage(12, 5, 0.01)),
+            missing,
+            referee.metrics(referee.Usage(8, 0, 0.02)),
+        ]
+        self.assertEqual(referee.total_usage(turns), referee.metrics(referee.Usage(20, 5, 0.03)))
+        self.assertEqual(referee.total_usage([missing, turns[-1]])["output_tokens"], 0)
+        self.assertEqual(referee.total_usage([missing]), missing)
+        self.assertEqual(referee.total_usage([]), missing)
+
+    def test_opus_tool_uses_and_shell_commands(self):
+        lines = [
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Looking"},'
+            '{"type":"tool_use","name":"mcp__rust-use__snapshot","input":{}},'
+            '{"type":"tool_use","name":"mcp__rust-use__act","input":{"script":"board move e2e4"}}]}}',
+            '{"type":"assistant","message":{"content":['
+            '{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}}',
+            '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x"}]}}',
+        ]
+        self.assertEqual(referee.parse_tools("opus", lines), [
+            {"name": "snapshot"}, {"name": "act"}, {"name": "Bash", "command": "pwd"},
+        ])
+
+    def test_codex_tool_uses_count_each_item_once_even_if_unfinished(self):
+        snapshot = '"id":"item_0","type":"mcp_tool_call","server":"rust-use","tool":"snapshot"'
+        lines = [
+            f'{{"type":"item.started","item":{{{snapshot}}}}}',
+            f'{{"type":"item.completed","item":{{{snapshot}}}}}',
+            '{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call",'
+            '"server":"rust-use","tool":"act"}}',
+            '{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"pwd"}}',
+            '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"e2e4"}}',
+            '{"type":"item.started"',
+        ]
+        self.assertEqual(referee.parse_tools("sol", lines), [
+            {"name": "snapshot"}, {"name": "act"}, {"name": "command_execution", "command": "pwd"},
+        ])
+
+    def test_model_command_lines(self):
+        work = referee.OUT / "example work"
+        config = referee.OUT / "mcp.json"
+        rng = random.Random(17)
+        self.assertEqual(referee.player_command("opus", "prompt", work, config, rng), [
+            "claude", "-p", "prompt", "--model", "opus", "--output-format", "stream-json",
+            "--verbose", "--no-session-persistence", "--setting-sources", "",
+            "--strict-mcp-config", "--mcp-config", str(config), "--tools", "",
+            "--allowedTools", "mcp__rust-use__*",
+        ])
+        self.assertEqual(referee.player_command("sol", "prompt", work, config, rng), [
+            "codex", "exec", "-m", "gpt-6.2-sol", "--ignore-user-config", "-s", "read-only",
+            "-c", f'mcp_servers.rust-use.command="{referee.ROOT / "target/debug/rust-use"}"',
+            "-c", 'mcp_servers.rust-use.args=["--app","chess","mcp"]',
+            "-c", 'mcp_servers.rust-use.default_tools_approval_mode="approve"',
+            "--skip-git-repo-check", "--ephemeral", "--json", "-C", str(work), "prompt",
+        ])
 
     def test_clock_text(self):
         for ms, expected in ((0, "0:00"), (999, "0:00"), (61_099, "1:01"), (600_000, "10:00")):
@@ -128,24 +189,42 @@ class RefereeTests(unittest.TestCase):
         cli.position.side_effect = [BEFORE, TWO_PLIES, BEFORE, AFTER, TWO_PLIES]
         cli.moves.side_effect = [["e4", "e5"], [], ["e4"], ["e4", "e5"]]
         cli.referee.return_value = '{"white_ms":0,"black_ms":0}'
-        options = referee.parse_args(["--fake", "--minutes", "1", "--max-moves", "1", "--increment", "5"])
+        options = referee.parse_args(["--minutes", "1", "--max-moves", "1", "--increment", "5"])
         now = 100.0
         deadlines = []
+        work_dirs = []
+        logs = [
+            b'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__rust-use__snapshot"}]}}\n'
+            b'{"type":"interrupted',
+            b'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__rust-use__snapshot"},'
+            b'{"type":"tool_use","name":"mcp__rust-use__act"}]}}\n'
+            b'{"type":"result","usage":{"input_tokens":12,"output_tokens":5},"total_cost_usd":0.01}\n',
+            b'{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call",'
+            b'"server":"rust-use","tool":"act"}}\n'
+            b'{"type":"turn.completed","usage":{"input_tokens":22,"cached_input_tokens":15,'
+            b'"output_tokens":4,"reasoning_output_tokens":3}}\n',
+        ]
 
-        def attempt(_env, deadline, _command, work, raw, stderr):
+        def attempt(_env, deadline, command, work, raw):
             nonlocal now
             self.assertEqual(list(work.iterdir()), [])
+            self.assertTrue(all(not path.exists() for path in work_dirs))
+            work_dirs.append(work.parent)
+            if command[0] == "claude":
+                config = Path(command[command.index("--mcp-config") + 1])
+                self.assertEqual(json.loads(config.read_text()), {"mcpServers": {"rust-use": {
+                    "command": str(referee.ROOT / "target/debug/rust-use"), "args": ["--app", "chess", "mcp"],
+                }}})
+            raw.write_bytes(logs[len(deadlines)])
             deadlines.append(deadline)
             now += 1 if len(deadlines) <= 2 else 0.5
-            raw.write_text('{"move":"e2e4"}\n')
-            stderr.touch()
             return 0
 
         with (
             patch.object(referee, "run_attempt", side_effect=attempt),
             patch.object(referee.time, "monotonic", side_effect=lambda: now),
         ):
-            match = referee.play_match(cli, options, {"w": "random", "b": "random"}, output, output)
+            match = referee.play_match(cli, options, {"w": "opus", "b": "sol"}, output, output)
 
         self.assertEqual(deadlines, [160, 160, 162])
         self.assertNotIn(call("state"), cli.referee.call_args_list)
@@ -161,9 +240,22 @@ class RefereeTests(unittest.TestCase):
         self.assertEqual(match["plies"][0]["attempts"], 2)
         self.assertEqual(match["totals"]["w"]["failed_attempts"], 1)
         self.assertEqual(match["totals"]["w"]["think_ms"], 2_000)
+        for record in (match["plies"][0], match["totals"]["w"]):
+            self.assertEqual((record["input_tokens"], record["output_tokens"], record["tokens"]), (12, 5, 17))
+        self.assertEqual(match["plies"][0]["tools"], [
+            {"name": "snapshot"}, {"name": "snapshot"}, {"name": "act"},
+        ])
         self.assertEqual(match["result_text"], "½-½ move limit")
         self.assertEqual(cli.referee.call_args_list[-2:], [call("status"), call("result", "½-½ move limit")])
-        self.assertTrue((output / "last-failed.jsonl").exists())
+        self.assertEqual(list(output.iterdir()), [output / "turns"])
+        self.assertEqual((output / "turns/1-w.jsonl").read_bytes(), logs[0] + b"\n" + logs[1])
+        self.assertEqual((output / "turns/2-b.jsonl").read_bytes(), logs[2])
+        referee.write_outputs(output, match)
+        report = (output / "report.md").read_text()
+        self.assertIn("**Tools used** — snapshot ×2, act ×1", report)
+        self.assertIn("12 input including cache, 5 output", report)
+        self.assertIn("22 input including cache, 7 output", report)
+        self.assertNotIn("Shell commands", report)
 
     def test_flag_discards_the_move_and_increment(self):
         output = self.workspace()
@@ -172,12 +264,14 @@ class RefereeTests(unittest.TestCase):
         cli.position.side_effect = [BEFORE, AFTER, BEFORE]
         cli.moves.side_effect = [["e4"], []]
         cli.referee.return_value = '{"white_ms":60000,"black_ms":60000}'
-        options = referee.parse_args(["--fake", "--minutes", "1", "--increment", "5"])
+        options = referee.parse_args(["--white", "sol", "--black", "random", "--minutes", "1", "--increment", "5"])
         now = 100.0
 
-        def attempt(_env, deadline, _command, _work, raw, _stderr):
+        event = b'{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"pwd"}}\n'
+
+        def attempt(_env, deadline, _command, _work, raw):
             nonlocal now
-            raw.touch()
+            raw.write_bytes(event)
             now = deadline
             return 0
 
@@ -185,7 +279,7 @@ class RefereeTests(unittest.TestCase):
             patch.object(referee, "run_attempt", side_effect=attempt),
             patch.object(referee.time, "monotonic", side_effect=lambda: now),
         ):
-            match = referee.play_match(cli, options, {"w": "random", "b": "random"}, output, output)
+            match = referee.play_match(cli, options, {"w": "sol", "b": "random"}, output, output)
 
         cli.act.assert_called_once_with("board undo")
         self.assertIn(call("clock", 0, 60_000), cli.referee.call_args_list)
@@ -194,6 +288,13 @@ class RefereeTests(unittest.TestCase):
         self.assertEqual(cli.referee.call_args_list[-2:], [call("status"), call("result", "0-1 White lost on time")])
         self.assertEqual(match["totals"]["w"]["clock_left_ms"], 0)
         self.assertEqual(match["unfinished_turn"]["attempts"], 1)
+        self.assertEqual(match["unfinished_turn"]["tools"], [{"name": "command_execution", "command": "pwd"}])
+        self.assertEqual((output / "turns/1-w.jsonl").read_bytes(), event)
+        referee.write_outputs(output, match)
+        report = (output / "report.md").read_text()
+        self.assertIn("**Tools used** — command_execution ×1", report)
+        self.assertIn('**Shell commands**\n\n      "pwd"', report)
+        self.assertIn("unavailable input including cache, unavailable output", report)
 
     def test_abort_clears_status_before_showing_the_result(self):
         for error, text in (
@@ -216,7 +317,7 @@ class RefereeTests(unittest.TestCase):
             patch.object(referee.time, "monotonic", return_value=100),
         ):
             self.assertEqual(referee.run_attempt(
-                {}, 100.5, ["player"], output, output / "stdout.jsonl", output / "stderr.log",
+                {}, 100.5, ["player"], output, output / "stdout.jsonl",
             ), -9)
         process.wait.assert_called_once_with(timeout=0.5)
 

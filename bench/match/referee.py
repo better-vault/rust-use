@@ -2,6 +2,7 @@
 """Run a clocked match through the chess demo's rust-use CLI."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 OUT = HERE / "out"
 DEBUG = ROOT / "target" / "debug"
+MCP_ARGS = ["--app", "chess", "mcp"]
 REFEREE_TOKEN_ENV = "RUST_USE_REFEREE_TOKEN"
 NAMES = {"opus": "Claude Opus 5.5", "sol": "GPT-6.2 Sol", "random": "Random"}
 COLORS = {"w": "White", "b": "Black"}
@@ -86,7 +88,7 @@ class Usage:
 
     @property
     def tokens(self):
-        return sum_known((self.input_tokens, self.output_tokens))
+        return sum_complete((self.input_tokens, self.output_tokens))
 
 
 @dataclass(frozen=True)
@@ -104,21 +106,27 @@ def clock_text(ms):
     return f"{minutes}:{seconds:02d}"
 
 
-def sum_known(values):
+def sum_complete(values):
     values = list(values)
     return None if None in values else sum(values)
 
 
-def total_usage(attempts, player):
-    costs = [a["cost_usd"] for a in attempts]
-    cost = None
-    if player == "opus" and None not in costs:
-        cost = float(sum(Decimal(str(value)) for value in costs))
-    return Usage(
-        sum_known(a["input_tokens"] for a in attempts),
-        sum_known(a["output_tokens"] for a in attempts),
-        cost,
+def sum_known(values):
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None
+
+
+def total_usage(records):
+    cost = sum_known(
+        Decimal(str(record["cost_usd"])) for record in records if record["cost_usd"] is not None
     )
+    return {
+        **{
+            key: sum_known(record[key] for record in records)
+            for key in ("input_tokens", "output_tokens", "tokens")
+        },
+        "cost_usd": float(cost) if cost is not None else None,
+    }
 
 
 def metrics(usage):
@@ -139,17 +147,6 @@ def token_count(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def codex_usage_objects(value):
-    if isinstance(value, dict):
-        if "input_tokens" in value or "output_tokens" in value:
-            yield Usage(token_count(value.get("input_tokens")), token_count(value.get("output_tokens")))
-        for item in value.values():
-            yield from codex_usage_objects(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from codex_usage_objects(item)
-
-
 def parse_usage(player, lines):
     if player == "random":
         return Usage(0, 0)
@@ -162,7 +159,7 @@ def parse_usage(player, lines):
         usage = usage if isinstance(usage, dict) else {}
         cost = result.get("total_cost_usd")
         return Usage(
-            sum_known(
+            sum_complete(
                 token_count(usage.get(key, default))
                 for key, default in (
                     ("input_tokens", None),
@@ -176,15 +173,69 @@ def parse_usage(player, lines):
 
     usages = []
     for event in json_events(lines):
-        event_type = re.sub(r"[^a-z]", "", str(event.get("type", "")).lower())
-        if event_type in {"turncomplete", "turncompleted", "turnfinished", "turnend", "turnended"}:
-            usages.extend(codex_usage_objects(event))
-    if not usages:
-        return Usage()
+        usage = event.get("usage")
+        if event.get("type") == "turn.completed" and isinstance(usage, dict):
+            usages.append(Usage(
+                token_count(usage.get("input_tokens")),
+                sum_complete(
+                    token_count(usage.get(key, default))
+                    for key, default in (("output_tokens", None), ("reasoning_output_tokens", 0))
+                ),
+            ))
     return Usage(
         sum_known(usage.input_tokens for usage in usages),
         sum_known(usage.output_tokens for usage in usages),
     )
+
+
+def opus_tools(events):
+    for event in events:
+        message = event.get("message")
+        if event.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            name = block.get("name")
+            if not isinstance(name, str):
+                continue
+            tool = {"name": name.removeprefix("mcp__rust-use__")}
+            arguments = block.get("input")
+            if name == "Bash" and isinstance(arguments, dict) and isinstance(arguments.get("command"), str):
+                tool["command"] = arguments["command"]
+            yield tool
+
+
+def codex_tools(events):
+    seen = set()
+    for event in events:
+        item = event.get("item")
+        if event.get("type") not in ("item.started", "item.completed") or not isinstance(item, dict):
+            continue
+        if item.get("type") == "mcp_tool_call" and isinstance(item.get("tool"), str):
+            server, name = item.get("server"), item["tool"]
+            tool = {"name": name if server == "rust-use" or not server else f"mcp__{server}__{name}"}
+        elif item.get("type") == "command_execution" and isinstance(item.get("command"), str):
+            tool = {"name": "command_execution", "command": item["command"]}
+        else:
+            continue
+        item_id = item.get("id")
+        if isinstance(item_id, str):
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+        yield tool
+
+
+def parse_tools(player, lines):
+    if player == "opus":
+        return list(opus_tools(json_events(lines)))
+    if player == "sol":
+        return list(codex_tools(json_events(lines)))
+    return []
 
 
 class ChessCli:
@@ -345,21 +396,23 @@ def player_command(player, prompt, work, mcp_config, rng):
         return [
             "claude", "-p", prompt, "--model", "opus", "--output-format", "stream-json",
             "--verbose", "--no-session-persistence", "--setting-sources", "",
-            "--strict-mcp-config", "--mcp-config", str(mcp_config), "--tools", "Bash",
-            "--allowedTools", "Bash(rust-use:*)",
+            "--strict-mcp-config", "--mcp-config", str(mcp_config), "--tools", "",
+            "--allowedTools", "mcp__rust-use__*",
         ]
     if player == "sol":
         return [
-            "codex", "exec", "-m", "gpt-6.2-sol", "-s", "workspace-write",
-            "-c", "sandbox_workspace_write.network_access=true", "--skip-git-repo-check",
+            "codex", "exec", "-m", "gpt-6.2-sol", "--ignore-user-config", "-s", "read-only",
+            "-c", f"mcp_servers.rust-use.command={json.dumps(str(DEBUG / 'rust-use'), ensure_ascii=False)}",
+            "-c", f"mcp_servers.rust-use.args={json.dumps(MCP_ARGS, separators=(',', ':'))}",
+            "-c", 'mcp_servers.rust-use.default_tools_approval_mode="approve"', "--skip-git-repo-check",
             "--ephemeral", "--json", "-C", str(work), prompt,
         ]
     return [sys.executable, str(HERE / "referee.py"), "--random-turn", str(rng.getrandbits(64))]
 
 
-def run_attempt(env, deadline, command, work, raw, stderr):
-    with raw.open("wb") as output, stderr.open("wb") as errors:
-        with child(command, cwd=work, env=env, stdout=output, stderr=errors) as process:
+def run_attempt(env, deadline, command, work, raw):
+    with raw.open("wb") as output:
+        with child(command, cwd=work, env=env, stdout=output, stderr=subprocess.DEVNULL) as process:
             try:
                 process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
@@ -367,15 +420,28 @@ def run_attempt(env, deadline, command, work, raw, stderr):
     return process.returncode
 
 
-def play_match(cli, options, players, output, session):
+def append_turn_log(raw, turn_log):
+    if not raw.exists():
+        return []
+    data = raw.read_bytes()
+    if data:
+        with turn_log.open("a+b") as log:
+            if log.tell():
+                log.seek(-1, os.SEEK_END)
+                if log.read(1) != b"\n":
+                    log.write(b"\n")
+            log.write(data)
+    return data.splitlines()
+
+
+def play_match(cli, options, players, output, sessions):
     template = (HERE / "prompt.md").read_text(encoding="utf-8")
-    config = session / "mcp-empty.json"
-    config.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    log_dir = output / "turns"
+    log_dir.mkdir()
     rng = random.Random(options.seed)
     plies = []
     clocks = {side: options.minutes * 60 for side in COLORS}
-    all_attempts = {side: [] for side in COLORS}
-    think_times = {side: [] for side in COLORS}
+    turns = {side: [] for side in COLORS}
     unfinished = None
     position = cli.position()
     result = None
@@ -387,7 +453,11 @@ def play_match(cli, options, players, output, session):
         name = NAMES[player]
         before = position
         accepted = [ply["san"] for ply in plies]
+        ply_number = len(plies) + 1
+        turn_log = log_dir / f"{ply_number}-{side}.jsonl"
+        turn_log.touch()
         attempts = []
+        tools = []
         failure = None
         stopped_at = None
         cli.referee("status", f"{name} is thinking…")
@@ -399,43 +469,46 @@ def play_match(cli, options, players, output, session):
             if now >= deadline:
                 result = end_condition(before, options.max_moves, flagged=side)
                 break
-            attempt_dir = session / f"ply-{len(plies) + 1:03d}-{attempt}"
-            work = attempt_dir / "work"
-            work.mkdir(parents=True)
-            raw, stderr = attempt_dir / "stdout.jsonl", attempt_dir / "stderr.log"
             prompt = template.format(
                 color=COLORS[side], opponent=NAMES[players[OTHER[side]]],
                 clock=clock_text(round((deadline - now) * 1_000)),
             )
             if failure:
                 prompt += f"\nRetry after the referee restored the position. {failure}\n"
-            command = player_command(player, prompt, work, config, rng)
-            try:
-                exit_code = run_attempt(cli.env, deadline, command, work, raw, stderr)
-                position = cli.position()
-                history = cli.moves()
-                failure = validate_turn(before, position, accepted, history)
-                now = time.monotonic()
-                if now >= deadline:
-                    failure = "The clock expired."
-                    result = end_condition(before, options.max_moves, flagged=side)
-                # A first failure leaves the same deadline in effect through rollback and retry.
-                if result is not None or failure is None or attempt == 2:
-                    stopped_at = now
-                    cli.referee("stop")
-                with raw.open("rb") as lines:
-                    usage = parse_usage(player, lines)
-                attempts.append({"exit_code": exit_code, "failure": failure, **metrics(usage)})
-                if failure:
-                    restore_position(cli, before, plies, history)
-                    position = before
-                    if result is None and attempt == 2:
-                        result = end_condition(before, options.max_moves, forfeited=side)
-                if failure or exit_code:
-                    keep_failure_logs(raw, stderr, output)
-            except BaseException:
-                keep_failure_logs(raw, stderr, output)
-                raise
+            with tempfile.TemporaryDirectory(dir=sessions, prefix="attempt-") as directory:
+                attempt_dir = Path(directory)
+                work = attempt_dir / "work"
+                work.mkdir()
+                raw = attempt_dir / "stdout.jsonl"
+                config = attempt_dir / "mcp.json"
+                if player == "opus":
+                    config.write_text(json.dumps({"mcpServers": {"rust-use": {
+                        "command": str(DEBUG / "rust-use"), "args": MCP_ARGS,
+                    }}}) + "\n", encoding="utf-8")
+                command = player_command(player, prompt, work, config, rng)
+                try:
+                    exit_code = run_attempt(cli.env, deadline, command, work, raw)
+                    position = cli.position()
+                    history = cli.moves()
+                    failure = validate_turn(before, position, accepted, history)
+                    now = time.monotonic()
+                    if now >= deadline:
+                        failure = "The clock expired."
+                        result = end_condition(before, options.max_moves, flagged=side)
+                    # A first failure leaves the same deadline in effect through rollback and retry.
+                    if result is not None or failure is None or attempt == 2:
+                        stopped_at = now
+                        cli.referee("stop")
+                finally:
+                    lines = append_turn_log(raw, turn_log)
+            usage = parse_usage(player, lines)
+            attempts.append({"exit_code": exit_code, "failure": failure, **metrics(usage)})
+            tools.extend(parse_tools(player, lines))
+            if failure:
+                restore_position(cli, before, plies, history)
+                position = before
+                if result is None and attempt == 2:
+                    result = end_condition(before, options.max_moves, forfeited=side)
             if result is not None or failure is None:
                 break
 
@@ -445,19 +518,20 @@ def play_match(cli, options, players, output, session):
         remaining = max(0, deadline - stopped_at)
         think_ms = round((clocks[side] - remaining) * 1_000)
         clocks[side] = remaining
-        think_times[side].append(think_ms)
-        all_attempts[side].extend(attempts)
         turn = {
+            "ply": ply_number,
             "side": side,
             "think_ms": think_ms,
-            **metrics(total_usage(attempts, player)),
+            **total_usage(attempts),
+            "tools": tools,
             "attempts": len(attempts),
             "attempt_log": attempts,
         }
+        turns[side].append(turn)
         if result is None:
             clocks[side] += options.increment
             plies.append({
-                "ply": len(plies) + 1, "uci": position.last, "san": history[-1],
+                "uci": position.last, "san": history[-1],
                 "fen_after": position.fen, **turn,
             })
             result = end_condition(position, options.max_moves)
@@ -466,21 +540,23 @@ def play_match(cli, options, players, output, session):
         cli.referee("clock", *(round(seconds * 1_000) for seconds in clocks.values()))
         cli.referee(
             "tokens",
-            *(sum(a["tokens"] or 0 for a in all_attempts[color]) for color in COLORS),
+            *(sum_known(turn["tokens"] for turn in turns[color]) or 0 for color in COLORS),
         )
 
     show_result(cli, result.text)
     totals = {}
-    for side, times in think_times.items():
-        attempts = all_attempts[side]
+    for side, side_turns in turns.items():
+        times = [turn["think_ms"] for turn in side_turns]
         totals[side] = {
             "moves": sum(ply["side"] == side for ply in plies),
             "think_ms": sum(times),
             "clock_left_ms": round(clocks[side] * 1_000),
             "average_think_ms": sum(times) / len(times) if times else 0,
             "longest_think_ms": max(times, default=0),
-            "failed_attempts": sum(a["failure"] is not None for a in attempts),
-            **metrics(total_usage(attempts, players[side])),
+            "failed_attempts": sum(
+                attempt["failure"] is not None for turn in side_turns for attempt in turn["attempt_log"]
+            ),
+            **total_usage(side_turns),
         }
     return {
         "players": {side: {"id": player, "name": NAMES[player]} for side, player in players.items()},
@@ -514,13 +590,6 @@ def show_abort_result(cli):
         raise
 
 
-def keep_failure_logs(raw, stderr, output):
-    if raw.exists():
-        shutil.copyfile(raw, output / "last-failed.jsonl")
-    if stderr.exists():
-        shutil.copyfile(stderr, output / "last-failed.stderr.log")
-
-
 def move_pairs(plies):
     return [
         f"{i // 2 + 1}. " + " ".join(ply["san"] for ply in plies[i:i + 2])
@@ -549,6 +618,9 @@ def write_report(path, match):
     lines = ["# rust-use match", "", f"**{match['result_text']}**", "", "## Moves", ""]
     lines.extend(move_pairs(match["plies"]) or ["No moves played."])
     lines.extend(("", "## Players"))
+    turns = match["plies"]
+    if match["unfinished_turn"]:
+        turns = [*turns, match["unfinished_turn"]]
     for side, player in match["players"].items():
         total = match["totals"][side]
         cost = total["cost_usd"]
@@ -562,6 +634,9 @@ def write_report(path, match):
             "unavailable" if total[key] is None else f"{total[key]:,}"
             for key in ("input_tokens", "output_tokens")
         ]
+        tools = [tool for turn in turns if turn["side"] == side for tool in turn["tools"]]
+        counts = Counter(tool["name"] for tool in tools)
+        tool_text = ", ".join(f"{name} ×{count}" for name, count in counts.items()) or "none recorded"
         lines.extend((
             "",
             f"### {COLORS[side]} — {player['name']}",
@@ -574,7 +649,12 @@ def write_report(path, match):
             f"- Tokens — {token_text[0]} input including cache, {token_text[1]} output",
             f"- Cost — {cost_text}",
             f"- Failed attempts — {total['failed_attempts']}",
+            f"- **Tools used** — {tool_text}",
         ))
+        commands = [tool["command"] for tool in tools if "command" in tool]
+        if commands:
+            lines.extend(("- **Shell commands**", ""))
+            lines.extend(f"      {json.dumps(command, ensure_ascii=False)}" for command in commands)
     lines.extend(("", f"Total match wall time — {match['wall_seconds']:.3f} s", ""))
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -731,24 +811,23 @@ def run(options):
     output.mkdir()
     recorder = None
     try:
-        with tempfile.TemporaryDirectory(dir=sessions, prefix="match-") as session:
-            with child([str(DEBUG / "chess-demo")], cwd=ROOT, env=app_env) as app:
-                with show_abort_result(cli):
-                    wait_for_app(cli, app)
-                    cli.act("board reset")
-                    cli.referee("players", f"{NAMES[players['w']]} | {NAMES[players['b']]}")
-                    initial_ms = options.minutes * 60_000
-                    cli.referee("clock", initial_ms, initial_ms)
-                    cli.referee("tokens", 0, 0)
-                    if options.record and (window_id := find_window(app.pid)):
-                        recorder = Recorder(output, window_id)
-                        recorder.thread.start()
-                    match = play_match(cli, options, players, output, Path(session))
-                if recorder:
-                    recorder.finished.set()
-                write_outputs(output, match)
-                if recorder:
-                    recorder.thread.join()
+        with child([str(DEBUG / "chess-demo")], cwd=ROOT, env=app_env) as app:
+            with show_abort_result(cli):
+                wait_for_app(cli, app)
+                cli.act("board reset")
+                cli.referee("players", f"{NAMES[players['w']]} | {NAMES[players['b']]}")
+                initial_ms = options.minutes * 60_000
+                cli.referee("clock", initial_ms, initial_ms)
+                cli.referee("tokens", 0, 0)
+                if options.record and (window_id := find_window(app.pid)):
+                    recorder = Recorder(output, window_id)
+                    recorder.thread.start()
+                match = play_match(cli, options, players, output, sessions)
+            if recorder:
+                recorder.finished.set()
+            write_outputs(output, match)
+            if recorder:
+                recorder.thread.join()
         if recorder:
             recorder.assemble(output)
     finally:

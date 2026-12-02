@@ -22,9 +22,9 @@ mod value;
 pub use action::{ActionRequest, ActionSpec, ChangeSource, Decision, ParamSpec};
 pub use behavior::{Behavior, Page, Primitive, Query};
 pub use behaviors::{
-    Combobox, DragDrop, Field, InlineEdit, Key, List, Orientation, Popup, Press, Range,
-    RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toggle, Transfer, Tree, TreeRow,
-    Typeahead,
+    Combobox, Dialog, DragDrop, Field, InlineEdit, Key, List, Orientation, Popup, Press, Range,
+    RovingFocus, Selection, SelectionMode, Tabs, TextInput, Toast, ToastLevel, ToastMessage,
+    Toggle, Transfer, Tree, TreeRow, Typeahead,
 };
 pub use describe::Describe;
 pub use error::{ActionError, InvokeError, ResolveError};

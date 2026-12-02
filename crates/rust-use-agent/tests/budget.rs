@@ -290,6 +290,30 @@ fn compact_screen_budget() {
 }
 
 #[test]
+fn explicit_boolean_attribute_budget() {
+    struct Answer(bool);
+    impl Primitive for Answer {
+        const NAME: &'static str = "answer";
+    }
+    impl Behavior for Answer {
+        fn describe(&self, out: &mut Describe) {
+            out.flag("ready", true)
+                .attr("hidden", false)
+                .bool_attr("result", self.0);
+        }
+    }
+
+    let ui = Ui::new();
+    ui.mount(Answer(true));
+    ui.mount(Answer(false));
+    let snapshot = ui.agent().snapshot().to_string();
+    assert_eq!(
+        snapshot,
+        "rev 2\n@1 answer ready result=true\n@2 answer ready result=false"
+    );
+}
+
+#[test]
 fn large_list_snapshot_budget() {
     const SNAPSHOTS: u32 = 100;
 

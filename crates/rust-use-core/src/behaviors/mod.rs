@@ -1,5 +1,7 @@
 mod combobox;
 
+mod dialog;
+
 mod drag_drop;
 
 mod inline_edit;
@@ -20,6 +22,8 @@ mod tabs;
 
 mod text_input;
 
+mod toast;
+
 mod toggle;
 
 mod transfer;
@@ -31,6 +35,7 @@ mod typeahead;
 mod value;
 
 pub use combobox::Combobox;
+pub use dialog::Dialog;
 pub use drag_drop::DragDrop;
 pub use inline_edit::InlineEdit;
 pub use list::List;
@@ -41,6 +46,7 @@ pub use roving_focus::{Key, Orientation, RovingFocus};
 pub use selection::{Selection, SelectionMode};
 pub use tabs::Tabs;
 pub use text_input::TextInput;
+pub use toast::{Toast, ToastLevel, ToastMessage};
 pub use toggle::Toggle;
 pub use transfer::Transfer;
 pub use tree::{Tree, TreeRow};

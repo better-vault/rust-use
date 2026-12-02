@@ -1,13 +1,14 @@
 //! Embed each built-in behavior in a primitive and drive its public agent interface.
 #![cfg(feature = "macros")]
 
-use rust_use::InvokeError;
 use rust_use::prelude::*;
+use rust_use::{InvokeError, ToastMessage};
 use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Primitive)]
 #[primitive(no_actions)]
@@ -697,6 +698,232 @@ fn popup() -> Result<(), InvokeError> {
     menu.act("close", ())?;
     menu.check(&Describe::new(), &["open"])
 }
+
+#[test]
+fn dialog_typed() -> Result<(), Box<dyn std::error::Error>> {
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = answers.clone();
+    let mut dialog = Dialog::new().on_close(move |result| {
+        if let Ok(mut answers) = recorded.lock() {
+            answers.push(result);
+        }
+    });
+    assert!(dialog.is_modal());
+    assert!(!dialog.is_open());
+    assert_eq!(dialog.result(), None);
+    assert_eq!(dialog.return_focus(), None);
+    let closed = Err(ActionError::Rejected("the dialog is not open".into()));
+    assert_eq!(dialog.confirm(), closed);
+    assert_eq!(dialog.cancel(), closed);
+
+    let target = Some("@42".parse::<ComponentId>()?);
+    dialog.open(target);
+    assert!(dialog.is_open());
+    assert_eq!(dialog.return_focus(), target);
+    dialog.confirm()?;
+    assert!(!dialog.is_open());
+    assert_eq!(dialog.result(), Some(true));
+    assert_eq!(dialog.return_focus(), target);
+
+    dialog.open(None);
+    assert_eq!(dialog.result(), None);
+    assert_eq!(dialog.return_focus(), None);
+    dialog.cancel()?;
+    assert!(!dialog.is_open());
+    assert_eq!(dialog.result(), Some(false));
+    assert!(!dialog.modal(false).is_modal());
+    assert_eq!(
+        answers.lock().ok().as_deref().map(Vec::as_slice),
+        Some(&[true, false][..])
+    );
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn dialog_agent() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Primitive)]
+    #[primitive(no_actions)]
+    struct ConfirmDelete {
+        #[behavior]
+        dialog: Dialog,
+    }
+
+    let ui = Ui::new();
+    let mut dialog = Dialog::new();
+    dialog.open(None);
+    let prompt = ui.mount(ConfirmDelete { dialog }).label("Delete?");
+    let agent = ui.agent();
+    let open = r#"@1 confirm-delete "Delete?" open !confirm !cancel"#;
+    assert_eq!(agent.snapshot().to_string(), format!("rev 2\n{open}"));
+    assert!(matches!(
+        agent.act("@1 open"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::UnknownAction { .. },
+            ..
+        })
+    ));
+    agent.act("@1 confirm")?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 3\n@1 confirm-delete \"Delete?\" result=true"
+    );
+    for action in ["confirm", "cancel"] {
+        assert!(matches!(
+            agent.act(format!("@1 {action}")),
+            Err(rust_use::ActError::Step {
+                source: InvokeError::Action(ActionError::Disabled(name)),
+                ..
+            }) if name == action
+        ));
+    }
+    prompt.update(ChangeSource::User, |prompt| prompt.dialog.open(None));
+    assert_eq!(agent.snapshot().to_string(), format!("rev 4\n{open}"));
+    agent.act("@1 cancel")?;
+    let snapshot = agent.snapshot();
+    assert_eq!(
+        snapshot.to_string(),
+        "rev 5\n@1 confirm-delete \"Delete?\" result=false"
+    );
+    assert_eq!(
+        snapshot.to_json()["components"][0]["attrs"]["result"],
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn toast_typed() -> Result<(), ActionError> {
+    let mut toast = Toast::new().max(2);
+    let oldest = toast.push("Old", ToastLevel::Info, None);
+    let persistent = toast.push("Saved", ToastLevel::Success, None);
+    let transient = toast.push("Retry", ToastLevel::Warning, Some(Duration::from_secs(1)));
+    assert!(oldest < persistent && persistent < transient);
+    assert_eq!(
+        toast
+            .messages()
+            .map(|message: &ToastMessage| message.id)
+            .collect::<Vec<_>>(),
+        [persistent, transient]
+    );
+    assert_eq!(
+        toast.dismiss(oldest),
+        Err(ActionError::Rejected(format!("no message {oldest}")))
+    );
+    assert_eq!(toast.expire(Instant::now() + Duration::from_secs(2)), 1);
+    assert_eq!(
+        toast
+            .messages()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+        [persistent]
+    );
+    toast.dismiss(persistent)?;
+    assert_eq!(toast.messages().count(), 0);
+
+    let mut toast = Toast::default();
+    let ids = ["One", "Two", "Three", "Four", "Five", "Six"]
+        .map(|text| toast.push(text, ToastLevel::Info, None));
+    assert_eq!(
+        toast
+            .messages()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+        ids[1..]
+    );
+    let mut toast = toast.max(0);
+    assert!(toast.push("Hidden", ToastLevel::Error, None) > ids[5]);
+    assert_eq!(toast.messages().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn toast_query() -> Result<(), InvokeError> {
+    let mut toast = Toast::new();
+    let first = toast.push("Saved résumé", ToastLevel::Success, None);
+    let second = toast.push("Working", ToastLevel::Info, None);
+    let third = toast.push("Résumé changed", ToastLevel::Warning, None);
+    let toast = Mounted::new(toast);
+    assert_eq!(
+        toast.ui.query(toast.control.id(), &Query::default())?,
+        Some(Page {
+            items: vec![
+                json!(format!("{third} warning: Résumé changed")),
+                json!(format!("{second} info: Working")),
+                json!(format!("{first} success: Saved résumé")),
+            ],
+            total: 3,
+            next: None,
+        })
+    );
+    let query = Query {
+        text: Some("RÉSUMÉ".into()),
+        from: 0,
+        limit: 1,
+    };
+    assert_eq!(
+        toast.ui.query(toast.control.id(), &query)?,
+        Some(Page {
+            items: vec![json!(format!("{third} warning: Résumé changed"))],
+            total: 2,
+            next: Some(1),
+        })
+    );
+    assert_eq!(
+        toast
+            .ui
+            .query(toast.control.id(), &Query { from: 1, ..query })?,
+        Some(Page {
+            items: vec![json!(format!("{first} success: Saved résumé"))],
+            total: 2,
+            next: None,
+        })
+    );
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn toast_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let mut toast = Toast::new();
+    toast.push("Working", ToastLevel::Info, None);
+    let newest = toast.push("Saved", ToastLevel::Success, None);
+    let toast = Mounted::new(toast);
+    let agent = toast.ui.agent();
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 1\n@1 control =\"success: Saved\" n=2 !dismiss(id:int) !dismiss_all ?query"
+    );
+    assert_eq!(
+        agent.handle("query @1 saved"),
+        format!("\"{newest} success: Saved\"\ntotal 1")
+    );
+    assert!(matches!(
+        agent.act("@1 dismiss 999"),
+        Err(rust_use::ActError::Step {
+            source: InvokeError::Action(ActionError::Rejected(reason)),
+            ..
+        }) if reason == "no message 999"
+    ));
+    agent.act(format!("@1 dismiss {newest}"))?;
+    assert_eq!(
+        agent.snapshot().to_string(),
+        "rev 2\n@1 control =\"info: Working\" n=1 !dismiss(id:int) !dismiss_all ?query"
+    );
+    agent.act("@1 dismiss_all")?;
+    assert_eq!(agent.snapshot().to_string(), "rev 3\n@1 control ?query");
+    for command in ["dismiss 1", "dismiss_all"] {
+        assert!(matches!(
+            agent.act(format!("@1 {command}")),
+            Err(rust_use::ActError::Step {
+                source: InvokeError::Action(ActionError::Disabled(_)),
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn drag_drop() -> Result<(), InvokeError> {
     let calls = Arc::new(AtomicUsize::new(0));

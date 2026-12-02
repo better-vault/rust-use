@@ -35,9 +35,9 @@ rev 7
   - The label is quoted and is omitted when the component has none.
   - `=<value>` is the primary value. It is omitted when there is none, or when it is `null`
     (an empty `Option`).
-  - Attributes appear in the order the component wrote them. A flag (`Value::Bool(true)`
-    written with `Describe::flag`) is a bare key. An attribute whose value is `false` or
-    `null` is omitted entirely.
+  - Attributes appear in the order the component wrote them. Booleans written with
+    `Describe::bool_attr` appear as `key=true` or `key=false`. Other true boolean attributes,
+    including flags, appear as bare keys. Other false boolean attributes and nulls are omitted.
   - Only actions that are enabled right now are listed, prefixed with `!`. Actions requiring a person use
     `!!`, as in `!!delete(id)`. Verbose docs append ` (needs a person: <text>)`.
     Structured action descriptions include the prompt in `confirm`.

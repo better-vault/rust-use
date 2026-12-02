@@ -59,6 +59,7 @@ pub(crate) fn component(w: &mut impl Write, c: &ComponentInfo, docs: bool) -> fm
     }
     for (k, v) in c.describe.attrs() {
         match v {
+            Value::Bool(b) if c.describe.is_explicit_bool(k) => write!(w, " {k}={b}")?,
             Value::Null | Value::Bool(false) => (),
             Value::Bool(true) => write!(w, " {k}")?,
             _ => {

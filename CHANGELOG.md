@@ -6,7 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 follows [semantic versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release
 (0.2.0, 0.3.0) may change the API, and a patch (0.1.1) is a fix that leaves it alone.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-02
+
+Text, overlays, menus and big lists; undo and waiting for agents; forgiving refs; and a testing kit.
+Still beta.
 
 ### Added
 
@@ -160,6 +163,7 @@ you depend on), `rust-use-core`, `rust-use-macros`, `rust-use-agent`, `rust-use-
   ([`bench/`](bench/README.md)).
 
 [Unreleased]: https://github.com/better-vault/rust-use/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/better-vault/rust-use/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/better-vault/rust-use/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/better-vault/rust-use/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/better-vault/rust-use/releases/tag/v0.1.0

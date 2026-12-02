@@ -404,6 +404,21 @@ more tokens** than rust-use with one `act` per move, and **208× more** than a s
 Method, fairness notes and the commands to reproduce all of this are in
 [`bench/README.md`](bench/README.md). The numbers are self-reported, from one machine.
 
+### A match: Claude Opus 5.5 vs GPT-6.2 Sol
+
+Can models play a real game through rust-use, choosing every move themselves? Opus 5.5 (White) and
+Sol 6.2 (Black) played a 10-minute game in the chess demo, both through the same two rust-use
+tools and with no engines or internet. Sol chose the sharp Marshall Attack and built a material
+lead, but **lost on time on move 23**. Opus used a median of 7 seconds per move against Sol's 23.
+Opus's side cost $0.92.
+
+<p align="center">
+  <img src="bench/match/results/2026-12-02-opus-vs-sol/replay.gif" width="720" alt="Replay of the Opus vs Sol game in the rust-use chess demo, with both chess clocks." />
+</p>
+
+The moves, per-move times, tokens, cost, every turn's raw log and how fairness was enforced are in
+[the match write-up](bench/match/results/2026-12-02-opus-vs-sol/README.md).
+
 ## Example: the chess demo
 
 A GPUI chess board that Claude Code plays move by move, in three ways: a generic MCP automation

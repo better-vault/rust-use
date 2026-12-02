@@ -1,0 +1,3 @@
+{"type":"thread.started","thread_id":"01a23591-fabf-7a83-983b-7824776c2118"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll check the position and play one move for Black."}}

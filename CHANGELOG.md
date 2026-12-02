@@ -6,6 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 follows [semantic versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release
 (0.2.0, 0.3.0) may change the API, and a patch (0.1.1) is a fix that leaves it alone.
 
+## [Unreleased]
+
+### Added
+
+- **Text input and inline editing.** `TextInput` supports character-indexed editing, selection,
+  validation and submit history. `InlineEdit` keeps a draft for people and lets an agent commit an
+  edit in one action.
+- **Dialogs and notifications.** Agents can `confirm` or `cancel` an open `Dialog`. `Toast`
+  queues messages with levels and optional expiry. Agents can read the newest message, query the
+  queue and dismiss messages by id.
+- **Menu paths.** `Menu` can choose a path such as `File/Export/PDF` from a closed or open menu.
+  Query lists enabled leaf items and their shortcuts.
+- **Viewports and resizable panes.** `Viewport` tracks visible rows, supports `scroll_to` and can
+  follow the end of a log. `Resize` sets a pane's size within its limits and adjusts its neighbor.
+- **Pending approvals and action errors.** Snapshots show `pending=<action>` while an action
+  awaits approval and `error="…"` after a failed action. A component's own error takes precedence.
+- **Undo for agent batches.** With `Ui::record_history` enabled, `undo` restores the last agent
+  batch on checkpointable components, subject to `allow`. It refuses the undo if a touched
+  component has since changed. The chess demo records history.
+- **Wait for changes.** `Agent::wait` and `rust-use wait` return a diff when the revision advances,
+  or the current revision on timeout. A waiting IPC request blocks only its own connection.
+- **Sections and label matching.** Group components with `Handle::section` and address them as
+  `"Settings > Volume"`. Labels also match by whole words, ignoring case and accents.
+- **Testing kit.** The `testing` feature adds `Harness` for agent and person actions,
+  `assert_line!` for snapshot assertions, and `Recorder` for events and change sources.
+
+### Changed
+
+- **Rejected edits can still change visible state.** Diffs now include changes made by a
+  rejected `TextInput` or `InlineEdit` action, such as an invalid value or a validation error.
+- **Ambiguous refs list sections.** `ResolveError::Ambiguous` lists each candidate's section
+  when set, along with its label or kind and id.
+
+### Fixed
+
+- **CI catches files written by a build.** The macOS build checks for a clean working tree to
+  catch generated files that could prevent publishing.
+
 ## [0.2.0] — 2026-11-28
 
 Five new behaviors, ways to keep secrets and risky actions away from agents, atomic scripts, a
@@ -121,6 +159,7 @@ you depend on), `rust-use-core`, `rust-use-macros`, `rust-use-agent`, `rust-use-
   a wire replay, a Claude Code runner and a side-by-side race video
   ([`bench/`](bench/README.md)).
 
+[Unreleased]: https://github.com/better-vault/rust-use/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/better-vault/rust-use/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/better-vault/rust-use/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/better-vault/rust-use/releases/tag/v0.1.0

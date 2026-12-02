@@ -1,6 +1,6 @@
-//! Tour a headless project settings screen with five behaviors.
+//! Tour a headless project settings screen with eight behaviors.
 //! Run with `cargo run -p rust-use --example agent_tour`.
-//! Read the snapshot, update all five controls in one batch, then search for countries.
+//! Read the snapshot, change settings in one batch, cancel a dialog, and search for countries.
 
 use rust_use::prelude::*;
 use std::{error::Error, io::Write};
@@ -41,6 +41,25 @@ fn tour(mut out: impl Write) -> Result<(), Box<dyn Error>> {
             .with_list("done", vec!["Create project".to_owned()]),
     })
     .label("Kanban");
+    ui.mount(Control {
+        input: TextInput::new().validate(|text| match text.split_once('@') {
+            Some((name, domain)) if !name.is_empty() && domain.contains('.') => Ok(()),
+            _ => Err("Enter an email address".into()),
+        }),
+    })
+    .label("Email");
+    ui.mount(Control {
+        input: Menu::new()
+            .item("File/Export/PDF")
+            .item("File/Export/CSV")
+            .item("File/Save"),
+    })
+    .label("Main menu");
+    let discard = ui
+        .mount(Control {
+            input: Dialog::new(),
+        })
+        .label("Discard changes?");
 
     let agent = ui.agent();
     writeln!(out, "{}", agent.snapshot())?;
@@ -49,21 +68,28 @@ fn tour(mut out: impl Write) -> Result<(), Box<dyn Error>> {
 Volume set 40
 Country pick sweden
 Files select docs/guide.md
-Kanban move "Write docs" doing"#,
+Kanban move "Write docs" doing
+Email set jane@example.com
+"Main menu" choose File/Export/PDF"#,
     )?;
     writeln!(out, "\n{reply}")?;
+    discard.update(ChangeSource::Program, |control| control.input.open(None));
+    writeln!(out, "\n{}", agent.diff())?;
+    writeln!(out, "\n{}", agent.act(r#""Discard changes?" cancel"#)?)?;
     writeln!(out, "\n{}", agent.query("Country", Some("sw"), 0)?)?;
     Ok(())
 }
 
 #[test]
-fn tour_updates_all_five_controls_and_searches_countries() -> Result<(), Box<dyn Error>> {
+fn tour_updates_settings_cancels_dialog_and_searches_countries() -> Result<(), Box<dyn Error>> {
     let mut output = Vec::new();
     tour(&mut output)?;
     let output = String::from_utf8(output)?;
     let sections: Vec<_> = output.trim_end().split("\n\n").collect();
-    let [snapshot, reply, countries] = sections.as_slice() else {
-        return Err("expected a snapshot, action reply, and query reply".into());
+    let [snapshot, reply, opened, cancelled, countries] = sections.as_slice() else {
+        return Err(
+            "expected a snapshot, settings reply, dialog diff, cancel reply, and query".into(),
+        );
     };
     assert!(snapshot.contains(&format!(
         r#""Country" n={} !pick(option:any) ?query"#,
@@ -76,9 +102,14 @@ fn tour_updates_all_five_controls_and_searches_countries() -> Result<(), Box<dyn
         r#""Country" =Sweden"#,
         r#""Files" sel=docs/guide.md"#,
         r#""Kanban" todo=0 doing=2 done=1"#,
+        r#""Email" ="jane@example.com""#,
+        r#""Main menu" last=File/Export/PDF"#,
     ] {
         assert!(reply.contains(change), "{reply}");
     }
+    assert!(opened.contains(r#""Discard changes?" open !confirm !cancel"#));
+    assert!(cancelled.starts_with("ok\n"));
+    assert!(cancelled.ends_with(r#""Discard changes?" result=false"#));
     assert_eq!(
         *countries,
         "Botswana\nEswatini\nSweden\nSwitzerland\ntotal 4"

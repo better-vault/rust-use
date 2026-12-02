@@ -93,6 +93,7 @@ cargo add rust-use --features gpui
 | `ipc` | | A local socket server so the `rust-use` CLI can drive a running app |
 | `mcp` | | The same three tools served over MCP |
 | `tauri` | | A Tauri v2 plugin that serves the `Ui` to the webview and to agents |
+| `testing` | | Mount components in tests, drive them as a person or agent, and check snapshots |
 
 ## Usage
 
@@ -130,25 +131,30 @@ agent.act("Mute toggle")?;
 Behaviors embed into a component with `#[behavior]`. Their state and actions merge into the
 component's own.
 
-- **Input**: `Press`, `Toggle`, `Field`, `Range` (a bounded number or a span)
-- **Choosing**: `Selection`, `Tabs`, `Combobox` (pick from a long list, or type your own)
+- **Input**: `Press`, `Toggle`, `Field`, `Range` (a bounded number or a span), `TextInput`
+  (text with validation), `InlineEdit` (edit a label in place)
+- **Choosing**: `Selection`, `Tabs`, `Combobox` (pick from a long list, or type your own),
+  `Menu` (choose an item by path)
 - **Collections**: `List` (reorder with `move`, search with `query`), `Transfer` (items between
-  named lists, like a kanban board), `Tree` (addressed by path: `select src/agent/format.rs`)
+  named lists, like a kanban board), `Tree` (addressed by path: `select src/agent/format.rs`),
+  `Viewport` (track visible rows and scroll to an item)
 - **Focus and keys**: `RovingFocus` (lists and 2-D grids), `Typeahead`
-- **Overlays**: `Popup`
+- **Overlays**: `Popup`, `Dialog` (confirm or cancel), `Toast` (read or dismiss notifications)
+- **Layout**: `Resize` (set the size of a pane)
 - **Pointer**: `DragDrop`
 
-[`examples/agent_tour.rs`](crates/rust-use/examples/agent_tour.rs) mounts five of them on one
-settings screen and changes them all with a single `act`.
+[`examples/agent_tour.rs`](crates/rust-use/examples/agent_tour.rs) mounts eight of them on one
+settings screen. It sets the email and chooses a menu item in the same `act` as the other settings,
+then cancels a dialog opened by the app.
 
 ### Coming next
 
 | Release | Behaviors | Also |
 | --- | --- | --- |
-| **0.3** | `TextInput`, `InlineEdit`, `Dialog`, `Menu`, `Viewport`, `Resize`, `Toast` | undo for agent changes, smarter refs, `observe`, a testing kit |
-| **Later** | `Canvas`, `CellRange`, `Calendar`, `Area`, `Form`, `Shortcuts`, `Clipboard` | a GPUI component kit, a model inside the app, more adapters, hardware, 1.0 |
+| **0.4** | `Canvas`, `CellRange` | opening closed tabs on the way to a target, keyboard pattern checks in tests, staged changes, separate keyboard and pointer change sources |
+| **Later** | `Calendar`, `Area`, `Form`, `Shortcuts`, `Clipboard` | a GPUI component kit, a model inside the app, more adapters, hardware, 1.0 |
 
-Every one is operated by an agent in a single direct action, such as `edit 3 "Groceries"` or `choose "Export"`.
+Every one is operated by an agent in a single direct action, such as `select A1:C4` for a block of cells.
 See **[ROADMAP.md](ROADMAP.md)** for what each will do, and
 [request a behavior](https://github.com/better-vault/rust-use/issues/new?template=feature_request.yml)
 to change the order.
@@ -169,6 +175,42 @@ It can connect three ways:
 - **CLI over a local socket**: `rust-use snapshot`, `rust-use act "board move e2e4"`. Any coding
   agent that can run a shell command can use it, including Claude Code, Codex and Cursor.
 - **MCP**: `rust-use mcp` serves the same tools to any MCP client.
+
+**Undo.** The app enables undo with `ui.record_history(&history)` and keeps the returned
+subscription alive while the agent works. `undo` restores everything the agent's last
+`act` changed, on components marked `#[primitive(checkpoint)]`. Run `rust-use undo` after a batch. It refuses the whole undo if a person
+changed any of those components since the batch.
+
+```rust
+let ui = rust_use::Ui::new();
+let history = rust_use::History::new();
+let _recording = ui.record_history(&history);
+```
+
+**Wait.** `rust-use wait` blocks until the app changes, then returns a diff. It returns
+immediately if changes are already available, or returns the current revision after the timeout.
+
+```sh
+rust-use wait --timeout 5000
+```
+
+**Sections and labels.** Use `handle.section("Settings")` to group a component. An agent can
+qualify a label with its section or match labels by whole words, ignoring case and accents.
+For example, `cafe` finds “Café”.
+
+```sh
+rust-use act '"Settings > Volume" set 40'
+rust-use act 'cafe toggle'
+```
+
+**Pending approvals and errors.** A snapshot shows `pending=` while an action awaits a person's
+approval. It shows `error=` after an agent action fails, until a successful action or direct
+update. A component's own error, such as an email validation message, takes precedence.
+
+```text
+@1 account "Account" pending=close !!close
+@2 email "Email" =jane error="Enter an email address" !set(text)
+```
 
 ### Keeping agents safe
 
@@ -206,6 +248,40 @@ let _guard = ui.require_approval(&approvals);
 ```
 
 - **`allow`** vetoes any agent action by rule, such as `.allow(|r| r.action != "delete")`.
+
+## Testing your components
+
+The testing kit mounts components without a window. Run the same scripts an agent would run and
+check the resulting snapshot line with `assert_line!`. A failed assertion prints the full snapshot.
+
+```toml
+[dev-dependencies]
+rust-use = { version = "0.3", features = ["testing"] }
+```
+
+```rust
+use rust_use::prelude::*;
+use rust_use::testing::{Harness, assert_line};
+
+#[test]
+fn agent_can_mute() {
+    #[derive(Primitive, Default)]
+    #[primitive(no_actions)]
+    struct MuteButton {
+        #[behavior]
+        toggle: Toggle,
+    }
+
+    let harness = Harness::new();
+    harness.mount(MuteButton::default(), "Mute");
+    harness.act_ok("Mute toggle");
+    assert_line!(
+        harness,
+        "Mute",
+        r#"@1 mute-button "Mute" =true !toggle !set(on:bool)"#
+    );
+}
+```
 
 ## Adding rust-use to an existing GPUI app
 

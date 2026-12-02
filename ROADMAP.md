@@ -21,42 +21,32 @@ hidden components, `#[action(confirm)]` with `Approvals`) · atomic `act` · sna
 components with paging, and component search · `rust-use-tauri` · faster snapshots for large lists ·
 session ids so the CLI survives app restarts
 
-## 0.3: text, overlays, history and big data (next)
+**0.3:** `TextInput` and `InlineEdit` (validated input and in-place editing) · `Dialog` and
+`Toast` (confirmations and notifications) · `Menu` (choose by path) · `Viewport` and `Resize`
+(scroll long lists and size panes) · pending approvals and errors in snapshots · undo for agent
+batches · `wait` for changes · section-qualified refs and forgiving label matching ·
+`rust_use::testing` for driving components and checking snapshots
 
-| Behavior | What an agent can do | Typical components |
-| --- | --- | --- |
-| `TextInput` | `set` text, `insert` at a position, `select` a range, see validation errors; input history | inputs, search boxes, editors |
-| `InlineEdit` | `edit` a label in place and commit or cancel | renaming list items, table cells |
-| `Dialog` | `confirm`, `cancel`; focus is trapped and restored for people | modals, alerts, sheets |
-| `Menu` | `open` and `choose` an item by label in one step, including submenus | context menus, menubars, command palettes |
-| `Viewport` | page through a long list with `query`, and `scroll_to` an item, without rendering it all; stick to the bottom for logs | virtualized lists, logs, chat transcripts |
-| `Resize` | `set` a pane or column size | split views, table columns |
-| `Toast` | read pending notifications, `dismiss` them | status messages |
+## 0.4 (next)
 
-**History and undo.** A `History` records every change with its source. An agent's changes can be
-undone on their own, without touching the person's, and a set of changes can be staged, shown and
-then committed or reverted.
+| Behavior | What an agent can do |
+| --- | --- |
+| `Canvas` | `pan`, `zoom`, `select` and `move` items by id on a 2-D surface, or `connect` ports between nodes in a diagram |
+| `CellRange` | `select` a block of cells and read or paste it as text in a spreadsheet or data grid |
 
-**Smarter refs.** Reach a component inside a closed tab, accordion or page, which the bridge opens
-on the way. Address one by place (`"Settings > Volume"`). Match labels whole-word, ignoring case
-and accents.
-
-**Busy and error state.** Snapshot lines carry `pending` while an async action runs and `error`
-when the last one failed, so an agent doesn't have to guess. (Planned for 0.2, moved here.)
-
-**`observe`.** Agents subscribe to changes and receive diffs as they happen, instead of polling
-`diff`. Each change says where it came from: keyboard, pointer, program or agent.
-
-**Testing kit.** `rust_use::testing` mounts a primitive headless, drives it like a person or an
-agent, and asserts on snapshots. Pattern checks verify the expected keyboard behavior of lists,
-menus, tabs, trees and dialogs.
+- **Open closed tabs on the way to a target.** An agent can act on a component in one call even
+  when its tab starts closed.
+- **Keyboard pattern checks in the testing kit.** Tests can catch regressions in how keyboard
+  navigation works in lists, menus, tabs, trees and dialogs.
+- **Staged changes.** A person can review a batch of proposed changes before committing or
+  reverting it.
+- **Separate keyboard and pointer change sources.** Tests and change listeners can tell whether
+  a person used the keyboard or a pointer.
 
 ## Later
 
 | Behavior | What an agent can do |
 | --- | --- |
-| `Canvas` | `pan`, `zoom`, `select` and `move` items by id on a 2-D surface; `connect` ports between nodes: diagrams, maps, boards |
-| `CellRange` | `select` a block of cells and read or paste it as text: spreadsheets, data grids |
 | `Lasso` | `select` every item inside a region |
 | `Calendar` | `pick` a date or range, step months, respect disabled days; place spans on a timeline |
 | `Area` | `set` a 2-D value: colour pickers, XY pads |
